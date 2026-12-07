@@ -1482,10 +1482,13 @@ struct HotkeyRuntimeHandle {
     primary_shortcut: Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
     #[cfg(desktop)]
     cleanup_override_shortcut: Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
-    /// Outcome of starting the Windows Right-Alt Raw Input listener
-    /// (ADR-0022); `None` until install tried.
-    #[cfg(target_os = "windows")]
+    /// Outcome of starting the native Right-Alt / Right-Option listener
+    /// (Windows Raw Input ADR-0022; macOS CGEventTap ADR-0025); `None` until install tried.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     native_listener: Mutex<Option<Result<(), String>>>,
+    /// Retains the dedicated macOS `CFRunLoop` tap handle for the process lifetime.
+    #[cfg(target_os = "macos")]
+    macos_tap_handle: Mutex<Option<hotkeys::macos::RightOptionHandle>>,
 }
 
 #[cfg(desktop)]
@@ -1554,10 +1557,10 @@ impl HotkeyRuntimeHandle {
         None
     }
 
-    /// The role a Right-Alt press currently maps to, via the same bound
-    /// shortcuts the plugin path uses, so rebinding works unchanged. Only the
-    /// Windows Raw Input listener needs it (ADR-0022).
-    #[cfg(any(target_os = "windows", test))]
+    /// The role a Right-Alt / Right-Option press currently maps to, via the same
+    /// bound shortcuts the plugin path uses, so rebinding works unchanged
+    /// (Windows Raw Input ADR-0022; macOS CGEventTap ADR-0025).
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     fn right_alt_role(&self, shift: bool) -> Option<HotkeyShortcutRole> {
         use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 
@@ -1597,7 +1600,7 @@ impl HotkeyRuntimeHandle {
             .map_err(|err| err.to_string())
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn native_listener_status(&self) -> Result<(), String> {
         self.native_listener
             .lock()
@@ -1606,7 +1609,7 @@ impl HotkeyRuntimeHandle {
             .unwrap_or_else(|| Err("Right-Alt listener has not started".to_string()))
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     fn native_listener_status(&self) -> Result<(), String> {
         Err("no native hotkey listener on this platform".to_string())
     }
@@ -1633,6 +1636,57 @@ impl HotkeyRuntimeHandle {
             .native_listener
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_right_option_listener(
+        &self,
+        app: tauri::AppHandle,
+        runtime: Arc<Mutex<HotkeyRuntime>>,
+        started: Instant,
+    ) {
+        let sink = Arc::new(RightAltRuntimeSink {
+            app,
+            runtime,
+            started,
+            hold_role: Mutex::new(None),
+        });
+        let status = match hotkeys::macos::spawn_right_option_listener(sink) {
+            Ok(handle) => {
+                *self
+                    .macos_tap_handle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("{} {err}", settings::APP_NAME);
+                *self
+                    .macos_tap_handle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                Err(err.to_string())
+            }
+        };
+        *self
+            .native_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    }
+
+    fn evict_idle_asr_if_idle(&self, now: Instant) -> usize {
+        let Some(runtime) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return 0;
+        };
+        let Ok(mut guard) = runtime.try_lock() else {
+            return 0;
+        };
+        guard.evict_idle_asr_if_idle(now)
     }
 
     fn ensure_idle(&self) -> Result<(), HotkeyBindingUpdateError> {
@@ -3082,6 +3136,13 @@ impl HotkeyRuntime {
         self.coordinator.state() == hotkeys::CaptureState::Idle
     }
 
+    fn evict_idle_asr_if_idle(&mut self, now: Instant) -> usize {
+        if !self.is_idle() {
+            return 0;
+        }
+        self.processor.evict_if_idle(now)
+    }
+
     #[cfg(test)]
     fn take_first_dictation_completion(&mut self) -> bool {
         let completed = self.first_dictation_completion_pending;
@@ -3672,11 +3733,12 @@ fn signal_at_ms(signal: hotkeys::Signal) -> u64 {
 }
 
 /// Bindings the global-shortcut plugin cannot serve on this platform, owned by
-/// a native listener instead: bare and Shift+Right-Alt on Windows, where
-/// `RegisterHotKey` cannot deliver a lone modifier (ADR-0022).
+/// a native listener instead: bare and Shift+Right-Alt on Windows (`WM_INPUT`,
+/// ADR-0022) and macOS (`CGEventTap`, ADR-0025).
 #[cfg(desktop)]
 fn served_by_native_listener(shortcut: &tauri_plugin_global_shortcut::Shortcut) -> bool {
-    cfg!(target_os = "windows") && shortcut.key == tauri_plugin_global_shortcut::Code::AltRight
+    cfg!(any(target_os = "windows", target_os = "macos"))
+        && shortcut.key == tauri_plugin_global_shortcut::Code::AltRight
 }
 
 #[cfg(desktop)]
@@ -3894,9 +3956,10 @@ fn finish_hotkey_signal<R: tauri::Runtime>(
     }
 }
 
-/// Feeds Windows Right-Alt Raw Input edges into the same runtime path as the
-/// plugin (ADR-0022). The role is fixed at press time for the whole hold.
-#[cfg(target_os = "windows")]
+/// Feeds native Right-Alt / Right-Option edges (Windows Raw Input ADR-0022;
+/// macOS CGEventTap ADR-0025) into the same runtime path as the plugin.
+/// The role is fixed at press time for the whole hold.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct RightAltRuntimeSink {
     app: tauri::AppHandle,
     runtime: Arc<Mutex<HotkeyRuntime>>,
@@ -3904,9 +3967,9 @@ struct RightAltRuntimeSink {
     hold_role: Mutex<Option<HotkeyShortcutRole>>,
 }
 
-#[cfg(target_os = "windows")]
-impl hotkeys::windows::RightAltSink for RightAltRuntimeSink {
-    fn owns(&self, shift: bool) -> bool {
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl RightAltRuntimeSink {
+    fn owns_hold(&self, shift: bool) -> bool {
         use tauri::Manager;
 
         self.app
@@ -3915,7 +3978,7 @@ impl hotkeys::windows::RightAltSink for RightAltRuntimeSink {
             .is_some()
     }
 
-    fn deliver(&self, edge: hotkeys::raw_key::RightAltEdge, at: Instant) {
+    fn deliver_edge(&self, edge: hotkeys::raw_key::RightAltEdge, at: Instant) {
         use hotkeys::raw_key::RightAltEdge;
         use tauri::Manager;
 
@@ -3942,6 +4005,28 @@ impl hotkeys::windows::RightAltSink for RightAltRuntimeSink {
         if let Some(role) = role {
             dispatch_hotkey_signal(&self.app, &self.runtime, self.started, role, signal);
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl hotkeys::windows::RightAltSink for RightAltRuntimeSink {
+    fn owns(&self, shift: bool) -> bool {
+        self.owns_hold(shift)
+    }
+
+    fn deliver(&self, edge: hotkeys::raw_key::RightAltEdge, at: Instant) {
+        self.deliver_edge(edge, at);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl hotkeys::macos::RightOptionSink for RightAltRuntimeSink {
+    fn owns(&self, shift: bool) -> bool {
+        self.owns_hold(shift)
+    }
+
+    fn deliver(&self, edge: hotkeys::raw_key::RightAltEdge, at: Instant) {
+        self.deliver_edge(edge, at);
     }
 }
 
@@ -4011,19 +4096,49 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
 
     let handle = app.state::<HotkeyRuntimeHandle>();
     handle.set_runtime(Arc::clone(&runtime));
-    // Windows Right-Alt (ADR-0022): start the Raw Input listener before
-    // registering, so `register_shortcut` reports its outcome and a failed
-    // listener surfaces as a registration failure (hotkeys invariant 3).
+    // Windows Right-Alt (ADR-0022) & macOS Right-Option (ADR-0025): start the
+    // native modifier listener before registering, so `register_shortcut`
+    // reports its outcome and an ungranted/failed listener either degrades to
+    // the TCC-free Carbon fallback on macOS or surfaces honestly (invariant 3).
     #[cfg(target_os = "windows")]
     handle.start_right_alt_listener(app.handle().clone(), Arc::clone(&runtime), started);
+    #[cfg(target_os = "macos")]
+    handle.start_right_option_listener(app.handle().clone(), Arc::clone(&runtime), started);
     // Wayland hotkey (ADR-0023): the compositor runs `<app> record …`, which
     // reaches this runtime over the local control socket (a no-op off Linux).
     // Started before the native grab so a Wayland session keeps a working path
     // even when the X11 grab is refused.
     install_control_socket(app.handle(), &runtime, started);
     let compositor = hotkeys::control::compositor_hotkey_status();
+    let mut macos_tcc_fallback_notice: Option<String> = None;
     match handle.register_shortcut(app.handle(), shortcut) {
         Ok(()) => handle.set_primary_shortcut(shortcut),
+        #[cfg(target_os = "macos")]
+        Err(err) if shortcut.key == tauri_plugin_global_shortcut::Code::AltRight => {
+            // ADR-0025: gracefully fall back to TCC-free Carbon bindings
+            // (`Control+Space`, then `F13`) so dictation works immediately even
+            // before Accessibility TCC is granted for bare Right Option.
+            let mut registered_fallback = None;
+            for candidate in [
+                hotkeys::macos::MACOS_TCC_FALLBACK_PRIMARY,
+                hotkeys::macos::MACOS_TCC_FALLBACK_SECONDARY,
+            ] {
+                if let Ok(fb_shortcut) = shortcut_from_binding(candidate) {
+                    if handle.register_shortcut(app.handle(), fb_shortcut).is_ok() {
+                        handle.set_primary_shortcut(fb_shortcut);
+                        registered_fallback = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            if let Some(fb) = registered_fallback {
+                let msg = format!("{err} (active TCC-free fallback: {fb})");
+                eprintln!("{} {msg}", settings::APP_NAME);
+                macos_tcc_fallback_notice = Some(msg);
+            } else {
+                return Err(err.into());
+            }
+        }
         // On Wayland a compositor binding replaces the grab entirely.
         Err(err) if compositor == hotkeys::control::CompositorHotkey::Bound => {
             eprintln!("Kaydence native hotkey grab unavailable ({err}); compositor binding active");
@@ -4048,15 +4163,20 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
     } else {
         handle.set_cleanup_override_shortcut(None);
     }
-    match hotkeys::control::wayland_hotkey_guidance(compositor) {
-        // An X11 grab on a Wayland desktop only ever sees XWayland windows, so
-        // it is not a working global hotkey: say so instead of going silently
-        // dead (hotkeys invariant 3). The first `record` command received
-        // flips this to registered.
-        Some(guidance) => app
-            .state::<RuntimeSnapshot>()
-            .mark_hotkey_registration_failed(guidance),
-        None => app.state::<RuntimeSnapshot>().mark_hotkey_registered(),
+    if let Some(notice) = macos_tcc_fallback_notice {
+        app.state::<RuntimeSnapshot>()
+            .mark_hotkey_registration_failed(notice);
+    } else {
+        match hotkeys::control::wayland_hotkey_guidance(compositor) {
+            // An X11 grab on a Wayland desktop only ever sees XWayland windows, so
+            // it is not a working global hotkey: say so instead of going silently
+            // dead (hotkeys invariant 3). The first `record` command received
+            // flips this to registered.
+            Some(guidance) => app
+                .state::<RuntimeSnapshot>()
+                .mark_hotkey_registration_failed(guidance),
+            None => app.state::<RuntimeSnapshot>().mark_hotkey_registered(),
+        }
     }
     Ok(())
 }
@@ -4339,6 +4459,22 @@ fn spawn_background_retention_sweeper(app: tauri::AppHandle, app_data_dir: PathB
         });
 }
 
+/// Periodic non-blocking sweep evicting resident ASR scratch buffers (`WhisperState`,
+/// and `WhisperContext` for oversized `> 180 MiB` models such as `large-v3-turbo`)
+/// after their configured `IdleResidencyPolicy` TTL expires (ADR-0026).
+#[cfg(desktop)]
+fn spawn_background_asr_idle_sweeper(app: tauri::AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("kaydence-asr-idle-ttl".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            use tauri::Manager;
+            let _ = app
+                .state::<HotkeyRuntimeHandle>()
+                .evict_idle_asr_if_idle(Instant::now());
+        });
+}
+
 /// Run the Kaydence desktop app. Called by the thin `main.rs` binary.
 ///
 /// Run the Tauri shell plus the current hotkey/audio/pipeline runtime.
@@ -4444,6 +4580,7 @@ pub fn run() {
                         .mark_hotkey_registration_failed(err.to_string());
                     eprintln!("Kaydence global hotkey disabled: {err}");
                 }
+                spawn_background_asr_idle_sweeper(app.handle().clone());
 
                 install_tray(app)?;
             }
@@ -5914,12 +6051,12 @@ mod tests {
     }
 
     #[test]
-    fn only_windows_serves_right_alt_natively() {
+    fn windows_or_macos_serves_right_alt_natively() {
         let right_alt = shortcut_from_binding("RightAlt").unwrap();
         let shift_right_alt = cleanup_override_shortcut_from_binding("Shift + RightAlt").unwrap();
-        let windows = cfg!(target_os = "windows");
-        assert_eq!(served_by_native_listener(&right_alt), windows);
-        assert_eq!(served_by_native_listener(&shift_right_alt), windows);
+        let native = cfg!(any(target_os = "windows", target_os = "macos"));
+        assert_eq!(served_by_native_listener(&right_alt), native);
+        assert_eq!(served_by_native_listener(&shift_right_alt), native);
         for binding in ["F13", "F14", "Control+Space", "Shift+F13"] {
             assert!(!served_by_native_listener(
                 &shortcut_from_binding(binding).unwrap()
@@ -5927,7 +6064,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn right_alt_registration_reports_the_listener_outcome() {
         let handle = HotkeyRuntimeHandle::default();

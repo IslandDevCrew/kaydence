@@ -39,6 +39,10 @@ pub trait CaptureProcessor {
         let _ = dictionary;
     }
 
+    fn evict_if_idle(&mut self, _now: std::time::Instant) -> usize {
+        0
+    }
+
     fn process_capture(
         &mut self,
         summary: &audio::CaptureSessionSummary,
@@ -164,6 +168,10 @@ where
     fn set_dictionary_pass(&mut self, dictionary: dictionary::DictionaryPass) {
         self.dictionary_hints = dictionary.bias_hints();
         self.dictionary = dictionary;
+    }
+
+    fn evict_if_idle(&mut self, now: std::time::Instant) -> usize {
+        self.engines.evict_if_idle(now)
     }
 
     fn process_capture(

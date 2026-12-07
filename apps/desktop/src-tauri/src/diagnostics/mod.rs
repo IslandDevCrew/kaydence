@@ -75,12 +75,19 @@ pub fn build_system_doctor_report(
     let arch = std::env::consts::ARCH.to_string();
     let first_run = &snapshot.settings.first_run;
 
-    let accessibility_granted = first_run
+    let mut accessibility_granted = first_run
         .permission_requirements
         .iter()
         .find(|req| req.id == "accessibility")
         .map(|req| req.state == FirstRunPermissionState::Ready)
         .unwrap_or_else(|| !cfg!(target_os = "macos"));
+    let mut effective_secure_input = secure_input_active;
+    #[cfg(target_os = "macos")]
+    {
+        let tcc = crate::hotkeys::macos::preflight_tcc();
+        accessibility_granted = accessibility_granted || tcc.accessibility_trusted;
+        effective_secure_input = effective_secure_input || tcc.secure_input_active;
+    }
 
     let microphone_granted = first_run.microphone_permission_ready
         || first_run
@@ -90,7 +97,7 @@ pub fn build_system_doctor_report(
             .is_some_and(|req| req.state == FirstRunPermissionState::Ready);
 
     let (hotkey_backend, fallback_hotkey, mut notes) = platform_hotkey_doctor_notes(snapshot);
-    if secure_input_active {
+    if effective_secure_input {
         notes.push(
             "macOS Secure Event Input is currently active (e.g. a Terminal password prompt or password manager); dictation injection will fail closed into a 15-second transient refusal buffer."
                 .to_string(),
@@ -109,7 +116,7 @@ pub fn build_system_doctor_report(
         fallback_hotkey,
         microphone_granted,
         accessibility_granted,
-        secure_input_active,
+        secure_input_active: effective_secure_input,
         ephemeral_wal_enabled: snapshot.settings.privacy.ephemeral_wal_enabled,
         notes,
     }
@@ -228,15 +235,52 @@ fn scrub_path_token(token: &str) -> String {
 
 fn platform_hotkey_doctor_notes(snapshot: &AppSnapshot) -> (String, String, Vec<String>) {
     let primary = &snapshot.settings.hotkey.primary_binding;
-    if cfg!(target_os = "macos") {
-        (
-            "macos_cgeventtap_or_carbon_hotkey".to_string(),
-            "Control+Space".to_string(),
-            vec![format!(
-                "Primary binding: {primary} (fallback chord: Control+Space or F13 when Input Monitoring / Accessibility TCC is pending)."
-            )],
-        )
-    } else if cfg!(target_os = "windows") {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::hotkeys::macos::{
+            preflight_tcc, resolve_macos_hotkey_plan, MacHotkeyPlan, MacTapMode,
+            MACOS_TCC_FALLBACK_PRIMARY,
+        };
+        let tcc = preflight_tcc();
+        match resolve_macos_hotkey_plan(primary, tcc) {
+            MacHotkeyPlan::NativeRightOption {
+                mode: MacTapMode::ActiveSession,
+            } => (
+                "macos_cgeventtap_active_session".to_string(),
+                MACOS_TCC_FALLBACK_PRIMARY.to_string(),
+                vec![format!(
+                    "Primary binding: {primary} via active session CGEventTap (ADR-0025; Accessibility TCC granted)."
+                )],
+            ),
+            MacHotkeyPlan::NativeRightOption {
+                mode: MacTapMode::ListenOnlySession,
+            } => (
+                "macos_cgeventtap_listen_only".to_string(),
+                MACOS_TCC_FALLBACK_PRIMARY.to_string(),
+                vec![format!(
+                    "Primary binding: {primary} via listen-only CGEventTap (ADR-0025; Input Monitoring TCC granted)."
+                )],
+            ),
+            MacHotkeyPlan::FallbackUntilTccGranted {
+                fallback_primary,
+                reason,
+                ..
+            } => (
+                "macos_carbon_tcc_fallback".to_string(),
+                fallback_primary.to_string(),
+                vec![reason],
+            ),
+            MacHotkeyPlan::CarbonShortcut { binding } => (
+                "macos_carbon_register_event_hotkey".to_string(),
+                MACOS_TCC_FALLBACK_PRIMARY.to_string(),
+                vec![format!(
+                    "Primary binding: {binding} via TCC-free Carbon RegisterEventHotKey (ADR-0025)."
+                )],
+            ),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if cfg!(target_os = "windows") {
         (
             "windows_raw_input_wm_input".to_string(),
             "Control+Space".to_string(),
