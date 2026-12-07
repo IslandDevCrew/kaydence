@@ -19,6 +19,7 @@ import {
   fetchPersonalLexicon,
   fetchRecentHistory,
   fetchSystemDoctorReport,
+  isTauriRuntime,
   loadHistoryAudio,
   openOsPermissionSettings,
   pickAndInstallModelArtifact,
@@ -219,14 +220,27 @@ export function App(): JSX.Element {
     setCapsule({ state: "idle" });
   }
 
-  function handleKeepRefused(): void {
+  async function handleKeepRefused(): Promise<void> {
+    if (isTauriRuntime() && capsule.utteranceId) {
+      const keptText = await recoverHeldUtterance(capsule.utteranceId, false);
+      const updatedHeld = await fetchHeldUtterances();
+      setHeldUtterances(updatedHeld);
+      setCapsule({
+        state: "held",
+        text: keptText || capsule.text,
+        reason: capsule.reason ?? "secure_field_kept",
+        utteranceId: capsule.utteranceId,
+      });
+      return;
+    }
     const kept: HeldUtteranceDto = {
-      id: `held_kept_${Date.now()}`,
-      text: "Held explicitly by operator after secure-field warning.",
-      reason: "secure_field_kept",
+      id: capsule.utteranceId ?? `held_kept_${Date.now()}`,
+      text:
+        capsule.text ?? "Held explicitly by operator after secure-field warning.",
+      reason: capsule.reason ?? "secure_field_kept",
       targetApp: "Protected input",
     };
-    setHeldUtterances((prev) => [kept, ...prev]);
+    setHeldUtterances((prev) => [kept, ...prev.filter((item) => item.id !== kept.id)]);
     setCapsule({
       state: "held",
       text: kept.text,
@@ -235,7 +249,12 @@ export function App(): JSX.Element {
     });
   }
 
-  function handleDiscardRefused(): void {
+  async function handleDiscardRefused(): Promise<void> {
+    if (capsule.utteranceId) {
+      await discardHeldUtterance(capsule.utteranceId);
+      const updatedHeld = await fetchHeldUtterances();
+      setHeldUtterances(updatedHeld);
+    }
     setCapsule({ state: "idle" });
   }
 
@@ -300,8 +319,8 @@ export function App(): JSX.Element {
           onSimulateState={handleSimulateCapsule}
           onRecoverHeld={(id, copyOnly) => void handleRecoverHeld(id, copyOnly)}
           onDiscardHeld={(id) => void handleDiscardHeld(id)}
-          onKeepRefused={handleKeepRefused}
-          onDiscardRefused={handleDiscardRefused}
+          onKeepRefused={() => void handleKeepRefused()}
+          onDiscardRefused={() => void handleDiscardRefused()}
           onNavigate={setActiveSection}
         />
 

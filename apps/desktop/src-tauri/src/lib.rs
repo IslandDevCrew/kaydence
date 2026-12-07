@@ -98,6 +98,13 @@ pub struct HeldUtteranceDto {
     pub target_app: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransientRecoveryAction {
+    CopyClipboard,
+    KeepHeldInMemory,
+    DeliverAndConsume,
+}
+
 /// Thread-safe live capsule state + transient in-memory Secure-Field refusal buffer
 /// + lock-free control-socket status mirror.
 #[derive(Debug)]
@@ -198,24 +205,31 @@ impl CapsuleStateStore {
             .clone()
     }
 
-    pub fn keep_or_take_transient(
+    pub fn resolve_transient_recovery(
         &self,
         id: &str,
-        remove: bool,
+        copy_to_clipboard: bool,
         now_ms: u64,
-    ) -> Option<HeldUtteranceDto> {
+    ) -> Option<(HeldUtteranceDto, TransientRecoveryAction)> {
         self.prune_expired(now_ms);
         let mut items = self
             .transient_refused
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pos = items.iter().position(|item| item.id == id)?;
-        if remove {
-            let entry = items.remove(pos);
-            drop(items);
-            self.clear_if_matching_utterance(id);
-            Some(entry)
-        } else {
+        let is_refused = items[pos].status == "refused";
+
+        if copy_to_clipboard {
+            if is_refused {
+                let entry = items.remove(pos);
+                drop(items);
+                self.clear_if_matching_utterance(id);
+                Some((entry, TransientRecoveryAction::CopyClipboard))
+            } else {
+                let entry = items[pos].clone();
+                Some((entry, TransientRecoveryAction::CopyClipboard))
+            }
+        } else if is_refused {
             // `[Keep held]` in memory for this session (clears the 15s countdown
             // while remaining transient-only — still never written to SQLite).
             items[pos].expires_at_ms = None;
@@ -230,7 +244,13 @@ impl CapsuleStateStore {
                 snap.state = "held".to_string();
                 snap.expires_at_ms = None;
             }
-            Some(entry)
+            Some((entry, TransientRecoveryAction::KeepHeldInMemory))
+        } else {
+            // Already held in memory -> consume and deliver (`Recover & Paste`).
+            let entry = items.remove(pos);
+            drop(items);
+            self.clear_if_matching_utterance(id);
+            Some((entry, TransientRecoveryAction::DeliverAndConsume))
         }
     }
 
@@ -1018,14 +1038,55 @@ fn recover_held_utterance(
     let now_ms = any_unix_ms();
 
     // 1. Check transient in-memory Secure-Field buffer first.
-    if let Some(entry) = capsule.keep_or_take_transient(trimmed, should_copy, now_ms) {
-        if should_copy {
-            inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
-        }
-        #[cfg(desktop)]
-        {
-            let snap = capsule.snapshot(now_ms);
-            emit_capsule_state(&app, &snap);
+    if let Some((entry, action)) = capsule.resolve_transient_recovery(trimmed, should_copy, now_ms)
+    {
+        match action {
+            TransientRecoveryAction::CopyClipboard => {
+                inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                #[cfg(desktop)]
+                {
+                    let snap = capsule.snapshot(now_ms);
+                    emit_capsule_state(&app, &snap);
+                }
+            }
+            TransientRecoveryAction::KeepHeldInMemory => {
+                #[cfg(desktop)]
+                {
+                    let snap = capsule.snapshot(now_ms);
+                    emit_capsule_state(&app, &snap);
+                }
+            }
+            TransientRecoveryAction::DeliverAndConsume => {
+                #[cfg(desktop)]
+                {
+                    let mut injector = inject::platform_injector();
+                    let outcome = inject::inject_committed_text(
+                        &mut injector,
+                        events::SessionId::new(ulid::Ulid::new()),
+                        &entry.text,
+                        inject::UnknownFieldPolicy::Lenient,
+                        false,
+                    );
+                    if !matches!(outcome, events::SessionEvent::Injected { .. }) {
+                        inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                    }
+                    let snap = capsule.set_snapshot(CapsuleStateSnapshot {
+                        state: "delivered".to_string(),
+                        text: Some(entry.text.clone()),
+                        raw_text: None,
+                        reason: None,
+                        rms: None,
+                        latency_ms: None,
+                        expires_at_ms: None,
+                        utterance_id: Some(trimmed.to_string()),
+                    });
+                    emit_capsule_state(&app, &snap);
+                }
+                #[cfg(not(desktop))]
+                {
+                    inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                }
+            }
         }
         return Ok(entry.text);
     }
@@ -1053,11 +1114,31 @@ fn recover_held_utterance(
             .ok_or_else(|| "Held utterance has no transcript text".to_string())?;
 
         if should_copy {
+            // Copy to clipboard without consuming the Held card (matches preview IPC).
             inject::copy_text_to_clipboard(&text, false).map_err(|err| err.0)?;
+        } else {
+            // `Recover & Paste` / `Paste here`: inject into focused target (falling
+            // back to clipboard when focus is inside Kaydence), resolve the Held
+            // session in SQLite, and emit `"delivered"`.
+            let mut injector = inject::platform_injector();
+            let outcome = inject::inject_committed_text(
+                &mut injector,
+                session_id,
+                &text,
+                inject::UnknownFieldPolicy::Lenient,
+                false,
+            );
+            let method = match outcome {
+                events::SessionEvent::Injected { method, .. } => method,
+                _ => {
+                    inject::copy_text_to_clipboard(&text, false).map_err(|err| err.0)?;
+                    events::InjectMethod::ClipboardRestore
+                }
+            };
             store
                 .record_event(&events::SessionEvent::Injected {
                     id: session_id,
-                    method: events::InjectMethod::ClipboardRestore,
+                    method,
                 })
                 .map_err(|err| err.to_string())?;
             let snap = capsule.set_snapshot(CapsuleStateSnapshot {

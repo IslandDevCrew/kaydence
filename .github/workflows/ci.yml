@@ -103,6 +103,16 @@ jobs:
     timeout-minutes: 60
     env:
       GGML_NATIVE: "OFF"
+      GGML_AVX: "OFF"
+      GGML_AVX2: "OFF"
+      GGML_BMI2: "OFF"
+      GGML_FMA: "OFF"
+      GGML_F16C: "OFF"
+      GGML_AVX_VNNI: "OFF"
+      GGML_AVX512: "OFF"
+      GGML_AVX512_VBMI: "OFF"
+      GGML_AVX512_VNNI: "OFF"
+      GGML_AVX512_BF16: "OFF"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -137,7 +147,7 @@ jobs:
         shell: bash
         run: |
           if [ -x scripts/verify-x86-isa-baseline.sh ]; then
-            bash scripts/verify-x86-isa-baseline.sh
+            bash scripts/verify-x86-isa-baseline.sh target/release
           fi
       - name: upload installers
         uses: actions/upload-artifact@v4
@@ -221,7 +231,7 @@ jobs:
         shell: bash
         run: |
           if [ -x scripts/verify-windows-o2.sh ]; then
-            bash scripts/verify-windows-o2.sh
+            bash scripts/verify-windows-o2.sh --self-test
           fi
       # --- Frontend (pnpm workspace) ---
       - name: install
@@ -251,7 +261,7 @@ jobs:
         shell: bash
         run: |
           if [ -x scripts/verify-x86-isa-baseline.sh ]; then
-            bash scripts/verify-x86-isa-baseline.sh
+            bash scripts/verify-x86-isa-baseline.sh --self-test
           fi
       - name: latency budget (root §5)
         shell: bash
@@ -259,6 +269,20 @@ jobs:
       - name: build Windows native WebView proof binary
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof == true
         shell: pwsh
+        env:
+          GGML_NATIVE: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
+          GGML_AVX_VNNI: "OFF"
+          GGML_AVX512: "OFF"
+          GGML_AVX512_VBMI: "OFF"
+          GGML_AVX512_VNNI: "OFF"
+          GGML_AVX512_BF16: "OFF"
+          CMAKE_C_FLAGS_RELEASE: "/nologo /MD /O2 /Ob2 /DNDEBUG /Brepro /W0"
+          CMAKE_CXX_FLAGS_RELEASE: "/nologo /MD /O2 /Ob2 /DNDEBUG /utf-8 /EHsc /Brepro /W0"
         run: |
           $output = Join-Path $env:GITHUB_WORKSPACE "ops\mission\evidence\windows-webview-proof"
           $null = New-Item -ItemType Directory -Force -Path $output

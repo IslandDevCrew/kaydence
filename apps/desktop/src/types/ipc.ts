@@ -3,6 +3,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { APP_VERSION } from "../version";
 
+export function isTauriRuntime(): boolean {
+  return isTauri();
+}
+
 export type CleanupDial = "raw" | "light" | "full";
 export type HotkeyMode = "push_to_talk" | "toggle";
 export type OsSkin = "mac" | "windows" | "linux";
@@ -874,6 +878,7 @@ export async function recordConductorDecision(params: {
     tier: params.tier,
     approved: params.approved,
     summary: params.summary,
+    targetHost: params.targetHost,
   });
 }
 

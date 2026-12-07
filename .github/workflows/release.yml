@@ -149,6 +149,18 @@ jobs:
       id-token: write
     env:
       GGML_NATIVE: "OFF"
+      GGML_AVX: "OFF"
+      GGML_AVX2: "OFF"
+      GGML_BMI2: "OFF"
+      GGML_FMA: "OFF"
+      GGML_F16C: "OFF"
+      GGML_AVX_VNNI: "OFF"
+      GGML_AVX512: "OFF"
+      GGML_AVX512_VBMI: "OFF"
+      GGML_AVX512_VNNI: "OFF"
+      GGML_AVX512_BF16: "OFF"
+      CMAKE_C_FLAGS_RELEASE: "/nologo /MD /O2 /Ob2 /DNDEBUG /Brepro /W0"
+      CMAKE_CXX_FLAGS_RELEASE: "/nologo /MD /O2 /Ob2 /DNDEBUG /utf-8 /EHsc /Brepro /W0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -172,11 +184,14 @@ jobs:
         run: |
           "$RUNNER_TEMP/tauri-cli/node_modules/.bin/tauri" build \
             --features asr-whisper,model-download --bundles msi,nsis
-      - name: verify Windows MSVC /O2 optimization (Issue #59)
+      - name: verify Windows MSVC /O2 optimization & portable x86 ISA (Issue #59 + K-21)
         shell: bash
         run: |
           if [ -x scripts/verify-windows-o2.sh ]; then
-            KAYDENCE_REQUIRE_O2_EVIDENCE=1 bash scripts/verify-windows-o2.sh
+            KAYDENCE_REQUIRE_O2_EVIDENCE=1 bash scripts/verify-windows-o2.sh target/release
+          fi
+          if [ -x scripts/verify-x86-isa-baseline.sh ]; then
+            bash scripts/verify-x86-isa-baseline.sh target/release
           fi
       - name: Azure Trusted Signing via OIDC (when configured)
         if: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' }}
@@ -234,6 +249,16 @@ jobs:
       id-token: write
     env:
       GGML_NATIVE: "OFF"
+      GGML_AVX: "OFF"
+      GGML_AVX2: "OFF"
+      GGML_BMI2: "OFF"
+      GGML_FMA: "OFF"
+      GGML_F16C: "OFF"
+      GGML_AVX_VNNI: "OFF"
+      GGML_AVX512: "OFF"
+      GGML_AVX512_VBMI: "OFF"
+      GGML_AVX512_VNNI: "OFF"
+      GGML_AVX512_BF16: "OFF"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -264,7 +289,7 @@ jobs:
       - name: portable x86 ISA baseline gate (K-21)
         run: |
           if [ -x scripts/verify-x86-isa-baseline.sh ]; then
-            bash scripts/verify-x86-isa-baseline.sh
+            bash scripts/verify-x86-isa-baseline.sh target/release
           fi
       - name: generate SHA256SUMS (Linux)
         run: |

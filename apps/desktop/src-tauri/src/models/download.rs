@@ -75,13 +75,15 @@ pub fn download_and_install(
             continue;
         }
         let sidecar_tmp = sidecar_dest.with_extension("part");
+        let expected_sha = sidecar.sha256.trim().to_ascii_lowercase();
         let mut sidecar_ok = false;
         for url in &sidecar.sources {
-            if fetch_to_path(url.trim(), &sidecar_tmp, max_bytes).is_ok() {
-                if std::fs::rename(&sidecar_tmp, &sidecar_dest).is_ok() {
-                    sidecar_ok = true;
-                    break;
-                }
+            if fetch_to_path(url.trim(), &sidecar_tmp, max_bytes).is_ok()
+                && super::hash_file_sha256(&sidecar_tmp).is_ok_and(|actual| actual == expected_sha)
+                && std::fs::rename(&sidecar_tmp, &sidecar_dest).is_ok()
+            {
+                sidecar_ok = true;
+                break;
             }
             let _ = crate::privacy_fs::zeroize_and_remove_file(&sidecar_tmp);
         }
@@ -228,14 +230,13 @@ fn fetch_to_path(url: &str, dest: &Path, max_bytes: u64) -> Result<(), String> {
         break resp;
     };
 
-    if let Some(len_header) = response.header("Content-Length") {
-        if let Ok(declared_len) = len_header.trim().parse::<u64>() {
-            if declared_len > max_bytes {
-                return Err(format!(
-                    "declared Content-Length {declared_len} exceeds cap {max_bytes}"
-                ));
-            }
-        }
+    let declared_len = response
+        .header("Content-Length")
+        .and_then(|hdr| hdr.trim().parse::<u64>().ok());
+    if let Some(len) = declared_len.filter(|&len| len > max_bytes) {
+        return Err(format!(
+            "declared Content-Length {len} exceeds cap {max_bytes}"
+        ));
     }
 
     let mut reader = response.into_reader().take(max_bytes.saturating_add(1));

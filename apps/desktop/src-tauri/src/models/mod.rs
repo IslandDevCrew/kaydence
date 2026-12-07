@@ -517,7 +517,7 @@ fn is_https_download_source(source: &str) -> bool {
         && !source.bytes().any(|byte| byte.is_ascii_control())
 }
 
-fn hash_file_sha256(path: &Path) -> io::Result<String> {
+pub(super) fn hash_file_sha256(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; HASH_BUFFER_BYTES];
