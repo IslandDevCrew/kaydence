@@ -52,15 +52,13 @@ pub struct WalWriter {
 impl WalWriter {
     /// Create `sessions/{session}.wav` under `dir`, writing the header
     /// immediately so the file is identifiable from byte 0.
+    ///
+    /// Enforces `0700` directory and `0600` file permissions on Unix plus OS
+    /// backup-exclusion metadata via `crate::privacy_fs` (D9).
     pub fn create(dir: &Path, session: &str) -> Result<Self, WalError> {
-        std::fs::create_dir_all(dir)?;
+        crate::privacy_fs::ensure_private_dir(dir)?;
         let path = dir.join(format!("{session}.wav"));
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .read(true)
-            .open(&path)?;
+        let mut file = crate::privacy_fs::open_private_rw_create(&path)?;
         file.write_all(&wav_header(0))?;
         file.sync_all()?;
         Ok(Self {
@@ -89,7 +87,9 @@ impl WalWriter {
             let clamped = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
             buf.extend_from_slice(&clamped.to_le_bytes());
         }
-        self.file.write_all(&buf)?;
+        let write_res = self.file.write_all(&buf);
+        buf.fill(0);
+        write_res?;
         self.samples_written += samples.len() as u64;
         self.samples_since_sync += samples.len() as u64;
         if self.samples_since_sync >= SYNC_INTERVAL_SAMPLES {
@@ -202,6 +202,12 @@ pub fn recover_dir(dir: &Path) -> Result<Vec<Recovered>, WalError> {
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+/// Overwrite a WAL file with zeros and remove it from disk (ephemeral WAL mode
+/// on successful `Injected` or `SecureField` refusal, D9).
+pub fn zeroize_and_remove_wal(path: &Path) -> Result<bool, WalError> {
+    Ok(crate::privacy_fs::zeroize_and_remove_file(path)?)
 }
 
 /// The 44-byte canonical PCM WAV header for our fixed format.
@@ -432,6 +438,28 @@ mod tests {
         let err = read_samples(&path).unwrap_err();
 
         assert!(matches!(err, WalError::NotRecoverable(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_writer_enforces_private_permissions_and_zeroize_unlink() {
+        let dir = tmp();
+        let mut w = WalWriter::create(&dir, "01PRIV").unwrap();
+        w.append(&[0.25, -0.25, 0.5, -0.5]).unwrap();
+        let path = w.finalize().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        assert!(zeroize_and_remove_wal(&path).unwrap());
+        assert!(!path.exists());
+        assert!(!zeroize_and_remove_wal(&path).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

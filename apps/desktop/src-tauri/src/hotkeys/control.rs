@@ -252,7 +252,7 @@ mod platform {
     use std::time::Duration;
 
     const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
-    const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
+    const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(100);
 
     #[derive(Debug, thiserror::Error)]
     pub enum ControlError {
@@ -409,6 +409,12 @@ mod platform {
 
     fn exchange(path: &Path, cmd: ControlCommand) -> std::io::Result<String> {
         let mut stream = UnixStream::connect(path)?;
+        if !same_user(&stream) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "control socket server UID mismatch",
+            ));
+        }
         stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
         stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
         stream.write_all(format!("{}\n", cmd.verb()).as_bytes())?;

@@ -81,7 +81,51 @@ pub enum UnknownFieldPolicy {
     Strict,
 }
 
-/// Outcome of the secure-field gate.
+impl UnknownFieldPolicy {
+    pub fn from_focus_policy(policy: crate::settings::UnknownFocusPolicy) -> Self {
+        match policy {
+            crate::settings::UnknownFocusPolicy::WarnAndAllow => Self::Lenient,
+            crate::settings::UnknownFocusPolicy::Refuse => Self::Strict,
+        }
+    }
+}
+
+/// Cross-platform check for OS-wide secure keyboard entry mode (macOS Carbon
+/// `IsSecureEventInputEnabled()`, active during `sudo`/`ssh`/1Password prompts).
+pub fn is_platform_secure_input_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_secure_event_input_enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Copy text to the user's clipboard on explicit recovery action, optionally
+/// marking it concealed/excluded from clipboard history managers.
+pub fn copy_text_to_clipboard(text: &str, concealed: bool) -> Result<(), InjectError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::copy_text_to_clipboard(text, concealed)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::copy_text_to_clipboard(text, concealed)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::copy_text_to_clipboard(text, concealed)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (text, concealed);
+        Err(InjectError(
+            "clipboard copy unavailable on this platform".to_string(),
+        ))
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     /// Proceed. `verified` is false when secure-field status could not be
@@ -448,6 +492,20 @@ mod tests {
         assert_eq!(
             decide_secure(FieldKind::Unknown, UnknownFieldPolicy::Strict),
             PolicyDecision::Refuse(HoldReason::SecureField)
+        );
+    }
+
+    #[test]
+    fn settings_unknown_focus_policy_maps_to_unknown_field_policy() {
+        assert_eq!(
+            UnknownFieldPolicy::from_focus_policy(
+                crate::settings::UnknownFocusPolicy::WarnAndAllow
+            ),
+            UnknownFieldPolicy::Lenient
+        );
+        assert_eq!(
+            UnknownFieldPolicy::from_focus_policy(crate::settings::UnknownFocusPolicy::Refuse),
+            UnknownFieldPolicy::Strict
         );
     }
 

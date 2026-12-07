@@ -57,10 +57,15 @@ pub enum CompositorFocus {
 
 /// Combine the AT-SPI observation with compositor focus into the field kind the
 /// secure-field policy decides on. Pure and total — the whole trust model:
+/// - any `Secure` AT-SPI observation ALWAYS wins, even when the compositor
+///   reports `NoWindow` (e.g. `hyprpolkitagent` / `pinentry` layer-shell modals)
+///   or a different PID (out-of-process credential helpers);
 /// - compositor + a11y agree on the process → trust the a11y classification;
-/// - they disagree / a11y silent → `Unknown` (opaque client);
-/// - no compositor truth → honour only `Secure` (refusing is the safe error).
+/// - they disagree / a11y silent → `Unknown` (opaque client).
 pub fn classify_focus(obs: Option<FocusObservation>, compositor: CompositorFocus) -> FieldKind {
+    if matches!(obs, Some(o) if o.kind == FieldKind::Secure) {
+        return FieldKind::Secure;
+    }
     match compositor {
         CompositorFocus::Window {
             pid: Some(window_pid),
@@ -68,12 +73,100 @@ pub fn classify_focus(obs: Option<FocusObservation>, compositor: CompositorFocus
             Some(o) if o.pid == Some(window_pid) => o.kind,
             _ => FieldKind::Unknown,
         },
-        CompositorFocus::Window { pid: None } | CompositorFocus::NoWindow => FieldKind::Unknown,
-        CompositorFocus::Unavailable => match obs {
-            Some(o) if o.kind == FieldKind::Secure => FieldKind::Secure,
-            _ => FieldKind::Unknown,
-        },
+        CompositorFocus::Window { pid: None }
+        | CompositorFocus::NoWindow
+        | CompositorFocus::Unavailable => FieldKind::Unknown,
     }
+}
+
+/// Pure classifier for credential/password-prompt process `comm` names inside a
+/// focused terminal or desktop session (defense in depth when a CLI prompt does
+/// not expose AT-SPI `PasswordText`).
+pub fn is_credential_prompt_comm(comm: &str) -> bool {
+    let trimmed = comm.trim();
+    matches!(
+        trimmed,
+        "sudo"
+            | "su"
+            | "passwd"
+            | "doas"
+            | "pkexec"
+            | "pinentry"
+            | "pinentry-curses"
+            | "pinentry-tty"
+            | "pinentry-gtk-2"
+            | "pinentry-gnome3"
+            | "pinentry-qt"
+            | "hyprpolkitagent"
+            | "polkit-agent-he"
+            | "ssh-askpass"
+            | "systemd-ask-pas"
+            | "cryptsetup"
+    )
+}
+
+fn has_credential_prompt_process(root_pid: u32) -> bool {
+    let mut frontier = vec![root_pid];
+    for _depth in 0..3 {
+        let mut next = Vec::new();
+        for pid in frontier {
+            if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+                if is_credential_prompt_comm(&comm) {
+                    return true;
+                }
+            }
+            let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+                continue;
+            };
+            for task in tasks.flatten().take(16) {
+                let children_path = task.path().join("children");
+                if let Ok(children) = std::fs::read_to_string(children_path) {
+                    for token in children.split_whitespace().take(32) {
+                        if let Ok(child_pid) = token.parse::<u32>() {
+                            next.push(child_pid);
+                        }
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    false
+}
+
+pub fn copy_text_to_clipboard(text: &str, _concealed: bool) -> Result<(), InjectError> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    drop(stdin);
+                    if child.wait().is_ok_and(|status| status.success()) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err(InjectError(
+        "Linux clipboard helper unavailable (install wl-clipboard or xclip)".to_string(),
+    ))
 }
 
 // ─────────────────────────────── AT-SPI focus tracker ──────────────────────
@@ -372,6 +465,14 @@ impl TextInjector for LinuxTextInjector {
 
     fn focused_field(&self) -> FieldKind {
         let compositor = Self::compositor_focus();
+        if let CompositorFocus::Window {
+            pid: Some(window_pid),
+        } = compositor
+        {
+            if has_credential_prompt_process(window_pid) {
+                return FieldKind::Secure;
+            }
+        }
         let observed = self.tracker.and_then(|tracker| {
             tracker
                 .latest
@@ -560,5 +661,39 @@ mod tests {
             classify_focus(None, CompositorFocus::Unavailable),
             FieldKind::Unknown
         );
+    }
+
+    #[test]
+    fn secure_observation_never_downgrades_on_layer_surface_or_helper_pid() {
+        // Layer-shell polkit/pinentry dialogs report NoWindow on Hyprland.
+        assert_eq!(
+            classify_focus(obs(FieldKind::Secure, 999), CompositorFocus::NoWindow),
+            FieldKind::Secure
+        );
+        // Out-of-process credential agent PID differs from parent window PID.
+        assert_eq!(
+            classify_focus(
+                obs(FieldKind::Secure, 999),
+                CompositorFocus::Window { pid: Some(42) }
+            ),
+            FieldKind::Secure
+        );
+        assert_eq!(
+            classify_focus(
+                obs(FieldKind::Secure, 999),
+                CompositorFocus::Window { pid: None }
+            ),
+            FieldKind::Secure
+        );
+    }
+
+    #[test]
+    fn credential_prompt_comms_are_flagged_as_secure() {
+        assert!(is_credential_prompt_comm("sudo\n"));
+        assert!(is_credential_prompt_comm("pinentry-curses"));
+        assert!(is_credential_prompt_comm("hyprpolkitagent"));
+        assert!(is_credential_prompt_comm("ssh-askpass"));
+        assert!(!is_credential_prompt_comm("nvim"));
+        assert!(!is_credential_prompt_comm("zsh"));
     }
 }

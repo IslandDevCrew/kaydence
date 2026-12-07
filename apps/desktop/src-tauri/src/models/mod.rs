@@ -24,6 +24,13 @@ pub const QUARANTINE_DIR_NAME: &str = "quarantine";
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
 const HTTPS_SCHEME_PREFIX: &str = concat!("https", "://");
 
+/// Compile-time embedded `models/registry.json` so packaged release builds never
+/// depend on the build machine's `CARGO_MANIFEST_DIR` path existing at runtime (D9).
+pub const EMBEDDED_REGISTRY_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../models/registry.json"
+));
+
 pub fn source_tree_models_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
@@ -90,9 +97,29 @@ pub struct ModelRegistry {
 }
 
 impl ModelRegistry {
+    /// Load the compile-time embedded registry (`models/registry.json`).
+    pub fn embedded() -> Result<Self, ModelRegistryError> {
+        Self::from_json(EMBEDDED_REGISTRY_JSON)
+    }
+
+    /// Load a registry from `path`. When `path` points to the default source-tree
+    /// registry location, release builds (`not(debug_assertions)`) always use the
+    /// compile-time embedded manifest so installed bundles cannot fail or be
+    /// hijacked via a build-machine path; debug builds also fall back to the
+    /// embedded manifest if the source tree is absent. Custom paths (such as test
+    /// fixtures) are always loaded directly from disk.
     pub fn load(path: &Path) -> Result<Self, ModelRegistryError> {
-        let json = std::fs::read_to_string(path)?;
-        Self::from_json(&json)
+        let is_default_source_path = path == source_tree_registry_path();
+        if is_default_source_path && cfg!(not(debug_assertions)) {
+            return Self::embedded();
+        }
+        match std::fs::read_to_string(path) {
+            Ok(json) => Self::from_json(&json),
+            Err(err) if is_default_source_path && err.kind() == io::ErrorKind::NotFound => {
+                Self::embedded()
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub fn from_json(json: &str) -> Result<Self, ModelRegistryError> {
@@ -159,6 +186,16 @@ impl ModelRegistry {
     }
 }
 
+/// Additional verified sidecar file belonging to a multi-file model entry
+/// (e.g. `vocab.json` or `decoder_joint-model.int8.onnx` alongside an ONNX encoder).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ModelSidecarEntry {
+    pub file: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ModelEntry {
     pub id: String,
@@ -181,12 +218,18 @@ pub struct ModelEntry {
     #[serde(default)]
     pub sources: Vec<String>,
     #[serde(default)]
+    pub additional_files: Vec<ModelSidecarEntry>,
+    #[serde(default)]
     pub note: Option<String>,
 }
 
 impl ModelEntry {
     pub fn is_checksum_placeholder(&self) -> bool {
         !is_sha256_hex(&self.sha256)
+            || self
+                .additional_files
+                .iter()
+                .any(|sidecar| !is_sha256_hex(&sidecar.sha256))
     }
 
     pub fn has_placeholder_sources(&self) -> bool {
@@ -198,22 +241,15 @@ impl ModelEntry {
     }
 
     pub fn artifact_path(&self, models_dir: &Path) -> Result<PathBuf, ModelRegistryError> {
-        if self.file.contains(['/', '\\']) {
-            return Err(ModelRegistryError::InvalidArtifactPath {
-                id: self.id.clone(),
-                file: self.file.clone(),
-            });
-        }
+        validate_model_filename(&self.id, &self.file, models_dir)
+    }
 
-        let file = Path::new(&self.file);
-        let mut components = file.components();
-        match (components.next(), components.next()) {
-            (Some(Component::Normal(_)), None) => Ok(models_dir.join(file)),
-            _ => Err(ModelRegistryError::InvalidArtifactPath {
-                id: self.id.clone(),
-                file: self.file.clone(),
-            }),
-        }
+    pub fn sidecar_artifact_path(
+        &self,
+        sidecar: &ModelSidecarEntry,
+        models_dir: &Path,
+    ) -> Result<PathBuf, ModelRegistryError> {
+        validate_model_filename(&self.id, &sidecar.file, models_dir)
     }
 
     pub fn verify_artifact(
@@ -231,26 +267,21 @@ impl ModelEntry {
             return Ok(ModelArtifactStatus::Missing { path });
         }
 
-        let actual = hash_file_sha256(&path)?;
-        let expected = self.sha256.trim().to_ascii_lowercase();
-        if actual != expected {
-            let quarantined_to = quarantine_artifact(&path, &actual).map_err(|source| {
-                ModelRegistryError::QuarantineFailed {
-                    id: self.id.clone(),
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-            return Err(ModelRegistryError::ChecksumMismatch {
-                id: self.id.clone(),
-                expected,
-                actual,
-                quarantined_to,
-            });
+        let mut total_bytes = verify_single_file(&self.id, &path, &self.sha256)?;
+        for sidecar in &self.additional_files {
+            let sidecar_path = self.sidecar_artifact_path(sidecar, models_dir)?;
+            if !sidecar_path.exists() {
+                return Ok(ModelArtifactStatus::Missing { path: sidecar_path });
+            }
+            total_bytes = total_bytes.saturating_add(verify_single_file(
+                &self.id,
+                &sidecar_path,
+                &sidecar.sha256,
+            )?);
         }
 
         Ok(ModelArtifactStatus::Ready {
-            size_bytes: path.metadata()?.len(),
+            size_bytes: total_bytes,
             path,
         })
     }
@@ -427,6 +458,54 @@ pub struct ModelInstallOutcome {
     pub size_bytes: u64,
 }
 
+fn validate_model_filename(
+    id: &str,
+    file_name: &str,
+    models_dir: &Path,
+) -> Result<PathBuf, ModelRegistryError> {
+    if file_name.contains(['/', '\\']) {
+        return Err(ModelRegistryError::InvalidArtifactPath {
+            id: id.to_string(),
+            file: file_name.to_string(),
+        });
+    }
+
+    let file = Path::new(file_name);
+    let mut components = file.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(models_dir.join(file)),
+        _ => Err(ModelRegistryError::InvalidArtifactPath {
+            id: id.to_string(),
+            file: file_name.to_string(),
+        }),
+    }
+}
+
+fn verify_single_file(
+    id: &str,
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<u64, ModelRegistryError> {
+    let actual = hash_file_sha256(path)?;
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if actual != expected {
+        let quarantined_to = quarantine_artifact(path, &actual).map_err(|source| {
+            ModelRegistryError::QuarantineFailed {
+                id: id.to_string(),
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+        return Err(ModelRegistryError::ChecksumMismatch {
+            id: id.to_string(),
+            expected,
+            actual,
+            quarantined_to,
+        });
+    }
+    Ok(path.metadata()?.len())
+}
+
 fn is_sha256_hex(value: &str) -> bool {
     let value = value.trim();
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -573,6 +652,7 @@ mod tests {
             first_run_required: false,
             default_for: Vec::new(),
             sources: vec!["TODO_primary".to_string()],
+            additional_files: Vec::new(),
             note: None,
         }
     }
@@ -991,5 +1071,43 @@ mod tests {
         let err = ModelRegistry::from_json(json).unwrap_err();
 
         assert!(matches!(err, ModelRegistryError::DuplicateModelId(id) if id == "same"));
+    }
+
+    #[test]
+    fn embedded_registry_parses_without_source_tree_dependency() {
+        let embedded = ModelRegistry::embedded().unwrap();
+        assert!(embedded.require("whisper-base-en-q5_1").is_ok());
+        assert!(embedded.require("silero-vad").is_ok());
+    }
+
+    #[test]
+    fn multi_file_manifest_verifies_primary_and_sidecar_checksums() {
+        let dir = tmp();
+        let primary_bytes = b"primary encoder weights";
+        let sidecar_bytes = b"{\"blank\":0}";
+        let mut model = entry("multi-asr", "encoder.onnx", sha256_for(primary_bytes));
+        model.additional_files = vec![ModelSidecarEntry {
+            file: "vocab.json".to_string(),
+            sha256: sha256_for(sidecar_bytes),
+            sources: Vec::new(),
+        }];
+
+        std::fs::write(dir.join("encoder.onnx"), primary_bytes).unwrap();
+        assert_eq!(
+            model.verify_artifact(&dir).unwrap(),
+            ModelArtifactStatus::Missing {
+                path: dir.join("vocab.json")
+            }
+        );
+
+        std::fs::write(dir.join("vocab.json"), sidecar_bytes).unwrap();
+        assert_eq!(
+            model.verify_artifact(&dir).unwrap(),
+            ModelArtifactStatus::Ready {
+                path: dir.join("encoder.onnx"),
+                size_bytes: (primary_bytes.len() + sidecar_bytes.len()) as u64,
+            }
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

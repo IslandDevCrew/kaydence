@@ -89,4 +89,33 @@ if [ -n "$hits" ]; then
   exit 1
 fi
 
-echo "RESULT: PASS (README promises present; network audit clean; no screen-capture primitives)"
+# Biometric / speaker-embedding primitives are permanently banned (D4 / ADR-0027 §5):
+# Personal Lexicon is strictly UTF-8 text-only; acoustic voiceprints are never stored.
+banned_biometric_patterns=(
+  "speaker_embedding"
+  "pyannote"
+  "ecapa_tdnn"
+  "wespeaker"
+  "resemblyzer"
+  "xvector"
+  "dvector"
+  "VoiceBiometric"
+)
+
+bio_grep_args=""
+for pattern in "${banned_biometric_patterns[@]}"; do
+  bio_grep_args="$bio_grep_args -e $pattern"
+done
+
+# shellcheck disable=SC2086
+bio_hits="$(cd "$ROOT" && grep -rnF $bio_grep_args apps crates \
+  --include='*.rs' --include='*.ts' --include='*.tsx' \
+  2>/dev/null | grep -vE '/(node_modules|target|dist)/' || true)"
+
+if [ -n "$bio_hits" ]; then
+  echo "$bio_hits" | sed 's/^/  BANNED BIOMETRIC PRIMITIVE: /' >&2
+  echo "RESULT: FAIL (acoustic voiceprints/speaker embeddings are permanently banned; Personal Lexicon is text-only)" >&2
+  exit 1
+fi
+
+echo "RESULT: PASS (README promises present; network audit clean; no screen-capture or biometric primitives)"

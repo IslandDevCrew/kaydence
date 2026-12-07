@@ -17,16 +17,20 @@ use std::cell::Cell;
 use std::thread;
 use std::time::Duration;
 
-use windows::core::{Interface, BSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE};
+use windows::core::{Interface, BSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -404,7 +408,12 @@ pub fn normalize_newlines_for_keystrokes(text: &str) -> String {
 /// target), independent of keyboard layout.
 fn send_unicode_text(text: &str) -> Result<(), InjectError> {
     let units: Vec<u16> = text.encode_utf16().collect();
-    for chunk in units.chunks(SENDINPUT_CHUNK / 2) {
+    for (idx, chunk) in units.chunks(SENDINPUT_CHUNK / 2).enumerate() {
+        if idx > 0 {
+            if let FocusProbe::Focused { facts, .. } = probe_focus() {
+                require_editable(&facts, "Windows keystroke chunk")?;
+            }
+        }
         let inputs: Vec<INPUT> = chunk
             .iter()
             .flat_map(|&unit| {
@@ -493,7 +502,7 @@ impl Clipboard for WindowsClipboard {
                     .to_string(),
             ));
         }
-        write_clipboard_text(&guard, text)?;
+        write_clipboard_text(&guard, text, true)?;
         self.mutated = true;
         Ok(())
     }
@@ -502,7 +511,7 @@ impl Clipboard for WindowsClipboard {
         match snap.0 {
             Some(text) => {
                 let guard = ClipboardGuard::open()?;
-                write_clipboard_text(&guard, &text)
+                write_clipboard_text(&guard, &text, false)
             }
             None if self.mutated => {
                 let _guard = ClipboardGuard::open()?;
@@ -512,6 +521,11 @@ impl Clipboard for WindowsClipboard {
             None => Ok(()),
         }
     }
+}
+
+pub fn copy_text_to_clipboard(text: &str, concealed: bool) -> Result<(), InjectError> {
+    let guard = ClipboardGuard::open()?;
+    write_clipboard_text(&guard, text, concealed)
 }
 
 /// Open/close RAII for the Win32 clipboard, with a short retry because another
@@ -543,25 +557,38 @@ fn read_clipboard_text() -> Option<String> {
     unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.ok()?;
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()?;
     let global = HGLOBAL(handle.0);
+    let max_units = unsafe { GlobalSize(global) } / std::mem::size_of::<u16>();
+    if max_units == 0 {
+        return None;
+    }
     let locked = unsafe { GlobalLock(global) };
     if locked.is_null() {
         return None;
     }
-    let mut units = Vec::new();
+    let mut units = Vec::with_capacity(max_units.min(4096));
     let mut cursor = locked as *const u16;
-    // The clipboard contract guarantees NUL termination for CF_UNICODETEXT.
+    // Bounded by GlobalSize so a malformed non-NUL-terminated CF_UNICODETEXT
+    // buffer can never read past the allocation (D9).
     unsafe {
-        while *cursor != 0 {
+        let mut read = 0usize;
+        while read < max_units && *cursor != 0 {
             units.push(*cursor);
             cursor = cursor.add(1);
+            read += 1;
         }
         let _ = GlobalUnlock(global);
     }
     Some(String::from_utf16_lossy(&units))
 }
 
-/// Write text as `CF_UNICODETEXT`. The `_guard` proves the clipboard is open.
-fn write_clipboard_text(_guard: &ClipboardGuard, text: &str) -> Result<(), InjectError> {
+/// Write text as `CF_UNICODETEXT`, optionally tagging it with Windows clipboard
+/// history and cloud-sync exclusion formats (`CanIncludeInClipboardHistory = 0`,
+/// `CanUploadToCloudClipboard = 0`, `ExcludeClipboardContentFromMonitorProcessing`).
+fn write_clipboard_text(
+    _guard: &ClipboardGuard,
+    text: &str,
+    exclude_from_history: bool,
+) -> Result<(), InjectError> {
     unsafe { EmptyClipboard() }
         .map_err(|e| InjectError(format!("Windows clipboard clear failed: {e}")))?;
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -570,6 +597,7 @@ fn write_clipboard_text(_guard: &ClipboardGuard, text: &str) -> Result<(), Injec
         .map_err(|e| InjectError(format!("Windows clipboard allocation failed: {e}")))?;
     let locked = unsafe { GlobalLock(global) };
     if locked.is_null() {
+        let _ = unsafe { GlobalFree(global) };
         return Err(InjectError(
             "Windows clipboard allocation could not be locked".to_string(),
         ));
@@ -578,10 +606,47 @@ fn write_clipboard_text(_guard: &ClipboardGuard, text: &str) -> Result<(), Injec
         std::ptr::copy_nonoverlapping(units.as_ptr(), locked as *mut u16, units.len());
         let _ = GlobalUnlock(global);
     }
-    // On success the system owns the allocation; it must not be freed here.
-    unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0))) }
-        .map_err(|e| InjectError(format!("Windows clipboard write failed: {e}")))?;
+    // On success the system owns the allocation; on failure we must free it.
+    if let Err(e) = unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0))) } {
+        let _ = unsafe { GlobalFree(global) };
+        return Err(InjectError(format!("Windows clipboard write failed: {e}")));
+    }
+    if exclude_from_history {
+        set_windows_clipboard_exclusion_markers();
+    }
     Ok(())
+}
+
+fn set_windows_clipboard_exclusion_markers() {
+    set_clipboard_dword_format("ExcludeClipboardContentFromMonitorProcessing", 0);
+    set_clipboard_dword_format("CanIncludeInClipboardHistory", 0);
+    set_clipboard_dword_format("CanUploadToCloudClipboard", 0);
+}
+
+fn set_clipboard_dword_format(format_name: &str, value: u32) {
+    let wide: Vec<u16> = format_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let fmt = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
+    if fmt == 0 {
+        return;
+    }
+    let Ok(global) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) }) else {
+        return;
+    };
+    let locked = unsafe { GlobalLock(global) };
+    if locked.is_null() {
+        let _ = unsafe { GlobalFree(global) };
+        return;
+    }
+    unsafe {
+        *(locked as *mut u32) = value;
+        let _ = GlobalUnlock(global);
+    }
+    if unsafe { SetClipboardData(fmt, Some(HANDLE(global.0))) }.is_err() {
+        let _ = unsafe { GlobalFree(global) };
+    }
 }
 
 // ─────────────────────────────── foreground app ────────────────────────────
