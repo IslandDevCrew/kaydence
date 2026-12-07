@@ -46,6 +46,17 @@ Press/Release edges a native grab produces.
    Bindings call `kaydence-ctl` (no GUI libraries, ~2 ms exec). The full
    binary costs ~74 ms to exec, which exceeds the 50 ms hotkey budget.
 
+9. **macOS Right-Option = dedicated-thread `CGEventTap` with TCC preflight &
+   Carbon fallback (ADR-0025).** Carbon `RegisterEventHotKey` cannot bind bare
+   modifiers (`AltRight`), and on macOS 27.2.1 `kCGEventTapOptionListenOnly`
+   returns a deceptive non-null `CFMachPortRef` even when untrusted. Always
+   preflight `AXIsProcessTrusted` / `CGPreflightListenEventAccess` first, prefer
+   `kCGEventTapOptionDefault` (sharing `inject/macos.rs`'s Accessibility grant),
+   auto-reenable on `kCGEventTapDisabledByTimeout`, emit `Signal::Chord` on any
+   non-modifier `KeyDown` during a hold so Option-symbol typing (`⌥e`, `⌥3`,
+   `⌥-`) passes through untouched without logging key identities, and fall back
+   gracefully to TCC-free `Control+Space` / `F13` until Accessibility is granted.
+
 ## Tests
 Rapid double-tap, hold-under-250ms, toggle auto-stop, rebind flow, conflict
 detection fake. Control path: verb parsing, idempotent start/stop, short-tap

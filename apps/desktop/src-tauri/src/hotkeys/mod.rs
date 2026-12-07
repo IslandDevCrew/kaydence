@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 pub mod control;
+pub mod macos;
 pub mod raw_key;
 
 #[cfg(target_os = "windows")]

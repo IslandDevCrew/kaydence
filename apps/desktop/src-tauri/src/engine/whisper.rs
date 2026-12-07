@@ -11,10 +11,11 @@
 //! default build stays free of the native whisper.cpp compile.
 
 use super::{
-    AsrEngine, AsrError, AsrRequest, AsrTranscript, AsrWarmup, EngineLane, LocalAsrAdapterSpec,
-    PartialTranscript,
+    AsrEngine, AsrError, AsrRequest, AsrTranscript, AsrWarmup, EngineLane, IdleResidencyPolicy,
+    LocalAsrAdapterSpec, PartialTranscript,
 };
 use crate::audio::wal::SAMPLE_RATE;
+use std::time::Instant;
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
@@ -123,20 +124,44 @@ pub fn degenerate_reason(text: &str, samples: usize) -> Option<Degenerate> {
 /// fallback for direct callers that do not run the lifecycle hook.
 pub struct WhisperCppEngine {
     spec: LocalAsrAdapterSpec,
+    policy: IdleResidencyPolicy,
     ctx: Option<WhisperContext>,
-    /// Reused across transcriptions: allocating whisper's decoding state cost
-    /// 14–167 ms per call. Every pass runs with `no_context`, so nothing from
-    /// one dictation can carry into the next.
+    /// Reused across transcriptions during active dictation bursts: allocating
+    /// whisper's decoding state cost 14–167 ms per call, but retaining it
+    /// indefinitely adds ~88.6 MB (`base.en`) to 428.3 MB (`large-v3-turbo`)
+    /// at rest (ADR-0026). `evict_if_idle` drops `state` (and `ctx` for models
+    /// exceeding `resident_model_cap_bytes`) after the idle TTL expires.
+    /// Every pass runs with `no_context`, so nothing from one dictation can
+    /// carry into the next.
     state: Option<WhisperState>,
+    last_active_at: Option<Instant>,
 }
 
 impl WhisperCppEngine {
     pub fn boxed(spec: LocalAsrAdapterSpec) -> Box<dyn AsrEngine + Send> {
-        Box::new(Self {
+        let policy = IdleResidencyPolicy::for_artifact_size(spec.artifact_size_bytes);
+        Self::boxed_with_policy(spec, policy)
+    }
+
+    pub fn boxed_with_policy(
+        spec: LocalAsrAdapterSpec,
+        policy: IdleResidencyPolicy,
+    ) -> Box<dyn AsrEngine + Send> {
+        Box::new(Self::new_with_policy(spec, policy))
+    }
+
+    pub fn new_with_policy(spec: LocalAsrAdapterSpec, policy: IdleResidencyPolicy) -> Self {
+        Self {
             spec,
+            policy,
             ctx: None,
             state: None,
-        })
+            last_active_at: None,
+        }
+    }
+
+    pub fn idle_policy(&self) -> IdleResidencyPolicy {
+        self.policy
     }
 
     fn ensure_state(&mut self) -> Result<&mut WhisperState, AsrError> {
@@ -248,7 +273,9 @@ impl AsrEngine for WhisperCppEngine {
     fn warm_up(&mut self) -> Result<AsrWarmup, AsrError> {
         // Load the model AND allocate the decoding state here, so neither
         // lands on the first dictation (engine invariant 6).
-        self.ensure_state().map(|_| AsrWarmup::Ready)
+        self.ensure_state()?;
+        self.last_active_at = Some(Instant::now());
+        Ok(AsrWarmup::Ready)
     }
 
     fn transcribe(&mut self, request: &AsrRequest) -> Result<AsrTranscript, AsrError> {
@@ -275,6 +302,7 @@ impl AsrEngine for WhisperCppEngine {
                 (partials, final_text) = self.run_pass(&request.samples, AUDIO_CTX_MAX, &prompt)?;
             }
         }
+        self.last_active_at = Some(Instant::now());
 
         if final_text.is_empty() {
             return Err(AsrError::EmptyTranscript);
@@ -285,6 +313,31 @@ impl AsrEngine for WhisperCppEngine {
             final_text,
             no_speech_probability: None,
         })
+    }
+
+    fn evict_if_idle(&mut self, now: Instant) -> bool {
+        if !self.policy.should_evict_state(self.last_active_at, now) {
+            return false;
+        }
+        self.evict_idle_state()
+    }
+
+    fn evict_idle_state(&mut self) -> bool {
+        let mut evicted = false;
+        if self.state.take().is_some() {
+            evicted = true;
+        }
+        if self
+            .policy
+            .should_evict_context(self.spec.artifact_size_bytes)
+            && self.ctx.take().is_some()
+        {
+            evicted = true;
+        }
+        if evicted {
+            self.last_active_at = None;
+        }
+        evicted
     }
 }
 
@@ -402,5 +455,52 @@ mod tests {
             assert!(ctx >= last, "window shrank at {tenth} tenths of a second");
             last = ctx;
         }
+    }
+
+    #[test]
+    fn whisper_engine_assigns_size_aware_idle_residency_policy_and_safe_cold_eviction() {
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        let base_spec = LocalAsrAdapterSpec {
+            model_id: "whisper-base.en-q5_1".to_string(),
+            lane: EngineLane::LocalCpu,
+            runtime: "whisper.cpp".to_string(),
+            artifact_path: PathBuf::from("/tmp/nonexistent-base.bin"),
+            artifact_size_bytes: 59_700_000,
+        };
+        let mut base_engine = WhisperCppEngine::new_with_policy(
+            base_spec.clone(),
+            IdleResidencyPolicy::for_artifact_size(base_spec.artifact_size_bytes),
+        );
+        assert_eq!(
+            base_engine.idle_policy().state_idle_ttl,
+            Some(super::super::DEFAULT_IDLE_STATE_TTL)
+        );
+        assert!(!base_engine
+            .idle_policy()
+            .should_evict_context(base_spec.artifact_size_bytes));
+        // Cold engine with no loaded state returns false without error.
+        assert!(!base_engine.evict_if_idle(Instant::now() + Duration::from_secs(600)));
+        assert!(!base_engine.evict_idle_state());
+
+        let turbo_spec = LocalAsrAdapterSpec {
+            model_id: "whisper-large-v3-turbo-q5_0".to_string(),
+            lane: EngineLane::LocalGpu,
+            runtime: "whisper.cpp".to_string(),
+            artifact_path: PathBuf::from("/tmp/nonexistent-turbo.bin"),
+            artifact_size_bytes: 573_400_000,
+        };
+        let turbo_engine = WhisperCppEngine::new_with_policy(
+            turbo_spec.clone(),
+            IdleResidencyPolicy::for_artifact_size(turbo_spec.artifact_size_bytes),
+        );
+        assert_eq!(
+            turbo_engine.idle_policy().state_idle_ttl,
+            Some(super::super::OVERSIZED_MODEL_IDLE_TTL)
+        );
+        assert!(turbo_engine
+            .idle_policy()
+            .should_evict_context(turbo_spec.artifact_size_bytes));
     }
 }
