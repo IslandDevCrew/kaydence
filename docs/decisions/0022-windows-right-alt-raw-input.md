@@ -1,9 +1,7 @@
 # ADR-0022: Windows Right-Alt push-to-talk via Raw Input with menu masking
 
-- **Status:** Proposed — the operator chose this approach ("Option A") on 2026-09-24
-  after the live probes below; the full design (keystroke-visibility limits, chord
-  stop, a new coordinator signal) awaits operator go on its PR. New platform input
-  surface in `hotkeys/` = root AGENTS §7.5 critical decision path.
+- **Status:** Accepted — ratified by operator D1 approval on 2026-12-07 (originally
+  selected as "Option A" on 2026-09-24 after live Windows 11 x64 Raw Input probes).
 - **Date:** 2026-09-24
 - **PRD items affected:** P1-P0-1 (global hotkey, push-to-talk + toggle); P1-P0-8
   (first run must not start with a broken default hotkey); hotkeys/AGENTS.md
