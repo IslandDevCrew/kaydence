@@ -1,3 +1,286 @@
+//! Build script for `kaydence` desktop backend.
+//!
+//! In addition to `tauri_build::build()`, enforces the Issue #59 Windows MSVC
+//! release optimization contract when `asr-whisper` is enabled: `cmake` 0.1.58
+//! strips `/O*` flags on Visual Studio generators (`generator.is_none() && msvc`)
+//! and overrides `CMAKE_C_FLAGS_RELEASE` / `CMAKE_CXX_FLAGS_RELEASE` without
+//! `/O2`, silently dropping `cl.exe` to `/Od` (~8.2x slower speech recognition).
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const REQUIRED_TARGETS: [&str; 3] = ["ggml-cpu", "ggml-base", "whisper"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsWhisperEnv<'a> {
+    target_os: &'a str,
+    target_env: &'a str,
+    profile: &'a str,
+    asr_whisper_enabled: bool,
+    allow_unoptimized: bool,
+    cmake_generator: Option<&'a str>,
+    cmake_c_flags_release: Option<&'a str>,
+    cmake_cxx_flags_release: Option<&'a str>,
+    cl_env: Option<&'a str>,
+}
+
+fn has_effective_o2_or_ox(flags: &str) -> bool {
+    let mut last_opt: Option<&str> = None;
+    for raw_tok in flags.split(|c: char| c.is_whitespace() || c == '"') {
+        let tok = raw_tok.trim();
+        if matches!(
+            tok,
+            "/O2"
+                | "-O2"
+                | "/Ox"
+                | "-Ox"
+                | "/Od"
+                | "-Od"
+                | "/O1"
+                | "-O1"
+                | "/Os"
+                | "-Os"
+                | "/Ot"
+                | "-Ot"
+        ) {
+            last_opt = Some(tok);
+        }
+        if matches!(tok, "/Od" | "-Od") {
+            return false;
+        }
+    }
+    matches!(last_opt, Some("/O2" | "-O2" | "/Ox" | "-Ox"))
+}
+
+fn decode_tlog_or_utf8(bytes: &[u8]) -> String {
+    if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.iter().take(128).any(|&b| b == 0) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn collect_files_named(root: &Path, predicate: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_named(&path, predicate, out);
+        } else if predicate(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
+    let mut tlogs = Vec::new();
+    collect_files_named(
+        wdir,
+        &|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("CL.command.") && n.ends_with(".tlog"))
+        },
+        &mut tlogs,
+    );
+
+    if !tlogs.is_empty() {
+        for req in REQUIRED_TARGETS {
+            let needle = format!("{req}.dir");
+            let mut saw_cmd = false;
+            for tlog in &tlogs {
+                let path_lower = tlog.to_string_lossy().to_ascii_lowercase();
+                if path_lower.contains("/debug/") || path_lower.contains("\\debug\\") {
+                    continue;
+                }
+                if !path_lower.contains(&needle) {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(tlog) else {
+                    continue;
+                };
+                let decoded = decode_tlog_or_utf8(&bytes);
+                for line in decoded.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('^') {
+                        continue;
+                    }
+                    saw_cmd = true;
+                    if !has_effective_o2_or_ox(trimmed) {
+                        return Err(format!(
+                            "Issue #59 guard: {} for target '{req}' was compiled without /O2 (or with /Od): {trimmed}",
+                            tlog.display()
+                        ));
+                    }
+                }
+            }
+            if !saw_cmd {
+                return Err(format!(
+                    "Issue #59 guard: missing Release CL.command tlog entries for '{req}' under {}",
+                    wdir.display()
+                ));
+            }
+        }
+        return Ok(true);
+    }
+
+    let ninja = wdir.join("build.ninja");
+    if ninja.is_file() {
+        let Ok(bytes) = fs::read(&ninja) else {
+            return Ok(false);
+        };
+        let text = decode_tlog_or_utf8(&bytes);
+        for req in REQUIRED_TARGETS {
+            let marker = format!("{req}.dir");
+            let mut saw_flags = false;
+            let mut in_target = false;
+            for line in text.lines() {
+                if line.starts_with("build ") {
+                    in_target = line.contains(&marker);
+                } else if in_target && line.trim_start().starts_with("FLAGS =") {
+                    saw_flags = true;
+                    if !has_effective_o2_or_ox(line) {
+                        return Err(format!(
+                            "Issue #59 guard: {} target '{req}' lacks /O2|-O2: {}",
+                            ninja.display(),
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+            if !saw_flags {
+                return Err(format!(
+                    "Issue #59 guard: {} had no FLAGS lines for '{req}'",
+                    ninja.display()
+                ));
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn verify_windows_msvc_whisper_release(
+    cfg: &WindowsWhisperEnv<'_>,
+    cargo_build_dir: Option<&Path>,
+) -> Result<(), String> {
+    let applies = cfg.target_os == "windows"
+        && cfg.target_env == "msvc"
+        && cfg.profile == "release"
+        && cfg.asr_whisper_enabled
+        && !cfg.allow_unoptimized;
+    if !applies {
+        return Ok(());
+    }
+
+    // 1. Inspect actual whisper-rs-sys build artifacts if present (whisper-rs-sys
+    //    runs before kaydence's build.rs in the same target/<profile>/build dir).
+    let mut verified_artifact = false;
+    if let Some(build_dir) = cargo_build_dir {
+        if let Ok(entries) = fs::read_dir(build_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("whisper-rs-sys-") {
+                    let out_build = entry.path().join("out").join("build");
+                    if out_build.is_dir() && inspect_whisper_out_build(&out_build)? {
+                        verified_artifact = true;
+                    }
+                }
+            }
+        }
+    }
+    if verified_artifact {
+        return Ok(());
+    }
+
+    // 2. Fallback environment check when build artifacts were external/cached:
+    //    Ninja generator avoids cmake-0.1.58's VS flag override; otherwise require
+    //    explicit /O2|/Ox in CMAKE_C(XX)_FLAGS_RELEASE or CL.
+    let uses_ninja = cfg
+        .cmake_generator
+        .is_some_and(|g| g.to_ascii_lowercase().contains("ninja"));
+    let c_cxx_o2 = cfg
+        .cmake_c_flags_release
+        .is_some_and(has_effective_o2_or_ox)
+        && cfg
+            .cmake_cxx_flags_release
+            .is_some_and(has_effective_o2_or_ox);
+    let cl_o2 = cfg.cl_env.is_some_and(has_effective_o2_or_ox);
+
+    if uses_ninja || c_cxx_o2 || cl_o2 {
+        Ok(())
+    } else {
+        Err(
+            "Issue #59 guard: Windows MSVC release build with `asr-whisper` has neither \
+             verified /O2 build logs, `CMAKE_GENERATOR=Ninja`, nor `/O2` in \
+             `CMAKE_C_FLAGS_RELEASE` + `CMAKE_CXX_FLAGS_RELEASE` (or `CL`). `cmake` 0.1.58 \
+             strips `/O2` on Visual Studio generators, causing an 8x ASR slowdown. Set \
+             CMAKE_C_FLAGS_RELEASE=\"/nologo /MD /O2 /Ob2 /DNDEBUG /Brepro /W0\" and \
+             CMAKE_CXX_FLAGS_RELEASE=\"/nologo /MD /O2 /Ob2 /DNDEBUG /utf-8 /EHsc /Brepro /W0\" \
+             (or CMAKE_GENERATOR=Ninja), then clean `-p whisper-rs-sys`."
+                .to_string(),
+        )
+    }
+}
+
+fn enforce_issue_59_guard() {
+    for var in [
+        "CMAKE_GENERATOR",
+        "CMAKE_C_FLAGS_RELEASE",
+        "CMAKE_CXX_FLAGS_RELEASE",
+        "CL",
+        "KAYDENCE_ALLOW_UNOPTIMIZED_WHISPER",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let profile = env::var("PROFILE").unwrap_or_default();
+    let asr_whisper_enabled = env::var_os("CARGO_FEATURE_ASR_WHISPER").is_some();
+    let allow_unoptimized = env::var("KAYDENCE_ALLOW_UNOPTIMIZED_WHISPER").as_deref() == Ok("1");
+    let cmake_generator = env::var("CMAKE_GENERATOR").ok();
+    let cmake_c_flags_release = env::var("CMAKE_C_FLAGS_RELEASE").ok();
+    let cmake_cxx_flags_release = env::var("CMAKE_CXX_FLAGS_RELEASE").ok();
+    let cl_env = env::var("CL").ok();
+
+    // OUT_DIR is `<target>/<profile>/build/kaydence-<hash>/out`; grandparent is `<target>/<profile>/build`.
+    let cargo_build_dir = env::var_os("OUT_DIR")
+        .map(PathBuf::from)
+        .and_then(|out| out.parent().and_then(Path::parent).map(Path::to_path_buf));
+
+    let cfg = WindowsWhisperEnv {
+        target_os: &target_os,
+        target_env: &target_env,
+        profile: &profile,
+        asr_whisper_enabled,
+        allow_unoptimized,
+        cmake_generator: cmake_generator.as_deref(),
+        cmake_c_flags_release: cmake_c_flags_release.as_deref(),
+        cmake_cxx_flags_release: cmake_cxx_flags_release.as_deref(),
+        cl_env: cl_env.as_deref(),
+    };
+
+    if let Err(reason) = verify_windows_msvc_whisper_release(&cfg, cargo_build_dir.as_deref()) {
+        panic!("{reason}");
+    }
+}
+
 fn main() {
+    enforce_issue_59_guard();
     tauri_build::build();
 }

@@ -13,6 +13,12 @@
 //! - **Compositor-mediated.** Keys travel through the compositor's normal input
 //!   path to whichever surface holds keyboard focus; the caller has already run
 //!   the focus binding (Pitfall P9) and secure-field gate (#8) before we type.
+//! - **K-11 physical modifier guard.** Hyprland bitwise-ORs modifier state across
+//!   all physical and virtual keyboards on the seat. Before typing (and before
+//!   each guarded batch), we check whether `SUPER`, `ALT`, or `CTRL` is
+//!   physically held (waiting up to `MODIFIER_RELEASE_WAIT_BUDGET = 150 ms`
+//!   before key 1). If a modifier stays held, typing aborts cleanly with a
+//!   Held-eligible error so compositor keybinds never fire and 0 words drop.
 //!
 //! Privacy (#1): the keymap reveals which characters are typed, so it is written
 //! to an anonymous sealed `memfd` — never a filesystem path — and the fd is
@@ -21,6 +27,7 @@
 #![allow(dead_code)]
 
 use super::xkb::{plan_typing, MAX_KEYS_PER_KEYMAP};
+use std::fmt;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
@@ -49,6 +56,179 @@ const KEYMAP_SETTLE: Duration = Duration::from_millis(15);
 /// to the new window).
 const GUARD_EVERY: usize = 4;
 
+/// Maximum bounded wait for physically held modifiers (`SUPER`/`ALT`/`CTRL`) to
+/// release before key 1 is injected (K-11 guard; keeps latency well inside budget).
+pub const MODIFIER_RELEASE_WAIT_BUDGET: Duration = Duration::from_millis(150);
+/// Poll cadence while waiting for a physically held modifier to release.
+pub const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Physically held chord-capable modifiers that could combine with virtual keys
+/// in compositors (such as Hyprland) that bitwise-OR modifier state across
+/// keyboards on the seat (K-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeldModifiers {
+    pub super_meta: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+impl HeldModifiers {
+    /// True if any binding-dangerous modifier (`SUPER`, `ALT`, or `CTRL`) is down.
+    pub fn any_dangerous(self) -> bool {
+        self.super_meta || self.alt || self.ctrl
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            super_meta: self.super_meta || other.super_meta,
+            alt: self.alt || other.alt,
+            ctrl: self.ctrl || other.ctrl,
+        }
+    }
+}
+
+impl fmt::Display for HeldModifiers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names = Vec::with_capacity(3);
+        if self.super_meta {
+            names.push("SUPER");
+        }
+        if self.alt {
+            names.push("ALT");
+        }
+        if self.ctrl {
+            names.push("CTRL");
+        }
+        if names.is_empty() {
+            f.write_str("none")
+        } else {
+            f.write_str(&names.join("+"))
+        }
+    }
+}
+
+/// Wait up to `budget` (polling every `poll_interval`) for `SUPER`/`ALT`/`CTRL`
+/// to release. Returns in 0 ms when no dangerous modifier is held; returns
+/// `Err(HeldModifiers)` if still held once `budget` elapses. Pure over closures.
+pub fn wait_for_modifier_release(
+    budget: Duration,
+    poll_interval: Duration,
+    probe: &mut dyn FnMut() -> HeldModifiers,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<(), HeldModifiers> {
+    let mut current = probe();
+    if !current.any_dangerous() {
+        return Ok(());
+    }
+    let step = if poll_interval.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        poll_interval
+    };
+    let mut waited = Duration::ZERO;
+    while waited < budget {
+        let slice = step.min(budget.saturating_sub(waited));
+        sleep(slice);
+        waited = waited.saturating_add(slice);
+        current = probe();
+        if !current.any_dangerous() {
+            return Ok(());
+        }
+    }
+    Err(current)
+}
+
+/// Parse space/comma/`+`-separated modifier names (e.g. `"SUPER+ALT"`, `"mod4"`).
+/// Pure.
+pub fn parse_modifier_tokens(raw: &str) -> HeldModifiers {
+    let mut out = HeldModifiers::default();
+    for tok in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        match tok.to_ascii_uppercase().as_str() {
+            "SUPER" | "META" | "LOGO" | "WIN" | "MOD4" => out.super_meta = true,
+            "ALT" | "MOD1" | "LALT" | "RALT" => out.alt = true,
+            "CTRL" | "CONTROL" => out.ctrl = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parse Hyprland `j/devices` JSON + optional `submap` reply into [`HeldModifiers`].
+/// Supports XKB modifier bitmasks (`Ctrl = 4`, `Alt/Mod1 = 8`, `Super/Mod4 = 64`),
+/// string arrays/tokens on keyboard entries, and active non-default Hyprland
+/// keybind submaps. Pure.
+pub fn parse_hyprland_held_modifiers(devices_json: &str, submap: Option<&str>) -> HeldModifiers {
+    let mut out = HeldModifiers::default();
+    if let Some(sm) = submap.map(str::trim) {
+        if !sm.is_empty() && !sm.eq_ignore_ascii_case("default") && sm != "unknown request" {
+            // Inside an active compositor keybind submap, any keystroke can
+            // trigger a submap action; treat as SUPER chord hazard.
+            out.super_meta = true;
+        }
+    }
+
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(devices_json) else {
+        return out;
+    };
+    let Some(keyboards) = val.get("keyboards").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for kb in keyboards {
+        for field in ["activeMods", "modifiers", "depressed", "heldModifiers"] {
+            match kb.get(field) {
+                Some(serde_json::Value::Number(num)) => {
+                    if let Some(mask) = num.as_u64() {
+                        if (mask & (1 << 2)) != 0 {
+                            out.ctrl = true;
+                        }
+                        if (mask & (1 << 3)) != 0 {
+                            out.alt = true;
+                        }
+                        if (mask & (1 << 6)) != 0 {
+                            out.super_meta = true;
+                        }
+                    }
+                }
+                Some(serde_json::Value::String(text)) => {
+                    out = out.merge(parse_modifier_tokens(text));
+                }
+                Some(serde_json::Value::Array(items)) => {
+                    for item in items {
+                        if let Some(text) = item.as_str() {
+                            out = out.merge(parse_modifier_tokens(text));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Best-effort rootless probe of live physical modifiers in the current Linux
+/// session (Hyprland IPC `j/devices` + `submap`, plus `$XDG_RUNTIME_DIR/kaydence/held-modifiers`
+/// when populated by compositor `hl.is_key_down` bindings).
+fn probe_physical_modifiers() -> HeldModifiers {
+    let mut held = HeldModifiers::default();
+    if super::hyprland::detected() {
+        let devices = super::hyprland::request("j/devices").unwrap_or_default();
+        let submap = super::hyprland::request("submap");
+        held = held.merge(parse_hyprland_held_modifiers(&devices, submap.as_deref()));
+    }
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !runtime_dir.is_empty() {
+            let state_path = std::path::Path::new(&runtime_dir)
+                .join(crate::settings::APP_NAME.to_lowercase())
+                .join("held-modifiers");
+            if let Ok(contents) = std::fs::read_to_string(state_path) {
+                held = held.merge(parse_modifier_tokens(&contents));
+            }
+        }
+    }
+    held
+}
+
 /// How a guarded delivery ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
@@ -56,6 +236,19 @@ pub enum Delivery {
     Complete,
     /// The target lost focus; `sent` keys went out before the check caught it.
     FocusMoved { sent: usize },
+}
+
+/// Outcome of a focus- AND K-11 modifier-guarded batch delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedDelivery {
+    Complete,
+    FocusMoved {
+        sent: usize,
+    },
+    ModifiersHeld {
+        modifiers: HeldModifiers,
+        sent: usize,
+    },
 }
 
 /// Send `keys` in batches of `every`, asking `still_focused` before each batch;
@@ -78,6 +271,33 @@ pub fn deliver_guarded<E>(
     Ok(Delivery::Complete)
 }
 
+/// Send `keys` in batches of `every`, checking both `still_focused` (Pitfall P9)
+/// and `held_modifiers` (K-11 physical modifier guard) before each batch. Pure.
+pub fn deliver_guarded_k11<E>(
+    keys: &[u32],
+    every: usize,
+    still_focused: &mut dyn FnMut() -> bool,
+    held_modifiers: &mut dyn FnMut() -> HeldModifiers,
+    send: &mut dyn FnMut(&[u32]) -> Result<(), E>,
+) -> Result<GuardedDelivery, E> {
+    let mut sent = 0;
+    for batch in keys.chunks(every.max(1)) {
+        if !still_focused() {
+            return Ok(GuardedDelivery::FocusMoved { sent });
+        }
+        let mods = held_modifiers();
+        if mods.any_dangerous() {
+            return Ok(GuardedDelivery::ModifiersHeld {
+                modifiers: mods,
+                sent,
+            });
+        }
+        send(batch)?;
+        sent += batch.len();
+    }
+    Ok(GuardedDelivery::Complete)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum VkError {
     #[error("no Wayland display in this session")]
@@ -92,6 +312,15 @@ pub enum VkError {
         "focus moved during delivery: typed {typed} of {total} characters; the rest was withheld"
     )]
     FocusMoved { typed: usize, total: usize },
+    #[error(
+        "physical modifier ({modifiers}) remained held past 150 ms: typed {typed} of {total} \
+         characters; remaining text withheld in history to avoid triggering compositor keybinds"
+    )]
+    ModifiersHeld {
+        modifiers: String,
+        typed: usize,
+        total: usize,
+    },
 }
 
 /// Registry/queue state. The virtual keyboard objects emit no events; the seat
@@ -189,11 +418,22 @@ impl VirtualKeyboard {
     }
 
     /// [`Self::type_text`], re-checking `still_focused` every [`GUARD_EVERY`]
-    /// keys and stopping with [`VkError::FocusMoved`] if the target lost focus.
+    /// keys and guarding against held physical modifiers (`SUPER`/`ALT`/`CTRL`)
+    /// with a bounded `<= 150 ms` pre-delivery release wait (K-11).
     pub fn type_text_guarded(
         &mut self,
         text: &str,
         still_focused: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, VkError> {
+        self.type_text_guarded_with_modifiers(text, still_focused, &mut probe_physical_modifiers)
+    }
+
+    /// Full guarded delivery with an injectable modifier probe for deterministic testing.
+    pub fn type_text_guarded_with_modifiers(
+        &mut self,
+        text: &str,
+        still_focused: &mut dyn FnMut() -> bool,
+        held_modifiers: &mut dyn FnMut() -> HeldModifiers,
     ) -> Result<usize, VkError> {
         let plan = plan_typing(text, MAX_KEYS_PER_KEYMAP);
         if plan.skipped > 0 {
@@ -202,6 +442,20 @@ impl VirtualKeyboard {
                 plan.skipped
             )));
         }
+        let total_keys = plan.key_count();
+        if let Err(held) = wait_for_modifier_release(
+            MODIFIER_RELEASE_WAIT_BUDGET,
+            MODIFIER_POLL_INTERVAL,
+            held_modifiers,
+            &mut std::thread::sleep,
+        ) {
+            return Err(VkError::ModifiersHeld {
+                modifiers: held.to_string(),
+                typed: 0,
+                total: total_keys,
+            });
+        }
+
         let mut typed = 0;
         for (n, chunk) in plan.chunks.iter().enumerate() {
             if n > 0 {
@@ -212,24 +466,38 @@ impl VirtualKeyboard {
             self.roundtrip()?;
             std::thread::sleep(KEYMAP_SETTLE);
             let (keyboard, queue, epoch) = (&self.keyboard, &mut self.queue, self.epoch);
-            let outcome = deliver_guarded(&chunk.keys, GUARD_EVERY, still_focused, &mut |batch| {
-                for key in batch {
-                    let t = (epoch.elapsed().as_millis() & u128::from(u32::MAX)) as u32;
-                    keyboard.key(t, *key, KEY_PRESSED);
-                    keyboard.key(t, *key, KEY_RELEASED);
-                }
-                queue
-                    .roundtrip(&mut VkState)
-                    .map(|_| ())
-                    .map_err(|e| VkError::Protocol(e.to_string()))
-            })?;
+            let outcome = deliver_guarded_k11(
+                &chunk.keys,
+                GUARD_EVERY,
+                still_focused,
+                held_modifiers,
+                &mut |batch| {
+                    for key in batch {
+                        let t = (epoch.elapsed().as_millis() & u128::from(u32::MAX)) as u32;
+                        keyboard.key(t, *key, KEY_PRESSED);
+                        keyboard.key(t, *key, KEY_RELEASED);
+                    }
+                    queue
+                        .roundtrip(&mut VkState)
+                        .map(|_| ())
+                        .map_err(|e| VkError::Protocol(e.to_string()))
+                },
+            )?;
             match outcome {
-                Delivery::Complete => typed += chunk.keys.len(),
-                Delivery::FocusMoved { sent } => {
+                GuardedDelivery::Complete => typed += chunk.keys.len(),
+                GuardedDelivery::FocusMoved { sent } => {
                     let _ = self.roundtrip();
                     return Err(VkError::FocusMoved {
                         typed: typed + sent,
-                        total: plan.key_count(),
+                        total: total_keys,
+                    });
+                }
+                GuardedDelivery::ModifiersHeld { modifiers, sent } => {
+                    let _ = self.roundtrip();
+                    return Err(VkError::ModifiersHeld {
+                        modifiers: modifiers.to_string(),
+                        typed: typed + sent,
+                        total: total_keys,
                     });
                 }
             }
@@ -353,5 +621,145 @@ mod tests {
             };
             assert_eq!(sent, switch_after * GUARD_EVERY);
         }
+    }
+
+    // ── K-11 physical modifier guard tests ──
+
+    #[test]
+    fn k11_modifier_wait_returns_immediately_when_clear() {
+        let mut sleeps = Vec::new();
+        let res = wait_for_modifier_release(
+            MODIFIER_RELEASE_WAIT_BUDGET,
+            MODIFIER_POLL_INTERVAL,
+            &mut HeldModifiers::default,
+            &mut |d| sleeps.push(d),
+        );
+        assert_eq!(res, Ok(()));
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn k11_modifier_wait_succeeds_if_super_alt_releases_within_150ms() {
+        let mut polls = 0usize;
+        let mut slept = Duration::ZERO;
+        let res = wait_for_modifier_release(
+            MODIFIER_RELEASE_WAIT_BUDGET,
+            MODIFIER_POLL_INTERVAL,
+            &mut || {
+                polls += 1;
+                if polls <= 3 {
+                    HeldModifiers {
+                        super_meta: true,
+                        alt: true,
+                        ctrl: false,
+                    }
+                } else {
+                    HeldModifiers::default()
+                }
+            },
+            &mut |d| slept += d,
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(slept, Duration::from_millis(45));
+    }
+
+    #[test]
+    fn k11_modifier_wait_times_out_at_150ms_without_dropping_words() {
+        let mut slept = Duration::ZERO;
+        let held = HeldModifiers {
+            super_meta: true,
+            alt: true,
+            ctrl: false,
+        };
+        let res = wait_for_modifier_release(
+            MODIFIER_RELEASE_WAIT_BUDGET,
+            MODIFIER_POLL_INTERVAL,
+            &mut || held,
+            &mut |d| slept += d,
+        );
+        assert_eq!(res, Err(held));
+        assert_eq!(slept, MODIFIER_RELEASE_WAIT_BUDGET);
+        assert_eq!(held.to_string(), "SUPER+ALT");
+    }
+
+    #[test]
+    fn k11_mid_delivery_modifier_press_stops_before_next_batch() {
+        let keys: Vec<u32> = (1..=12).collect();
+        let mut batches: Vec<Vec<u32>> = Vec::new();
+        let mut batch_idx = 0usize;
+        let outcome = deliver_guarded_k11(
+            &keys,
+            GUARD_EVERY,
+            &mut || true,
+            &mut || {
+                batch_idx += 1;
+                if batch_idx >= 2 {
+                    HeldModifiers {
+                        super_meta: false,
+                        alt: false,
+                        ctrl: true,
+                    }
+                } else {
+                    HeldModifiers::default()
+                }
+            },
+            &mut |batch| {
+                batches.push(batch.to_vec());
+                Ok::<(), &'static str>(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            GuardedDelivery::ModifiersHeld {
+                modifiers: HeldModifiers {
+                    super_meta: false,
+                    alt: false,
+                    ctrl: true
+                },
+                sent: 4
+            }
+        );
+        assert_eq!(batches, vec![vec![1, 2, 3, 4]]);
+    }
+
+    #[test]
+    fn k11_hyprland_devices_and_submap_parser_detects_held_modifiers() {
+        let clear = r#"{"keyboards":[{"name":"at-translated-set-2-keyboard","activeMods":0}]}"#;
+        assert_eq!(
+            parse_hyprland_held_modifiers(clear, Some("default\n")),
+            HeldModifiers::default()
+        );
+
+        let super_alt_mask = r#"{"keyboards":[{"name":"usb-kb","activeMods":72}]}"#; // 64 (Mod4) + 8 (Alt)
+        assert_eq!(
+            parse_hyprland_held_modifiers(super_alt_mask, Some("default")),
+            HeldModifiers {
+                super_meta: true,
+                alt: true,
+                ctrl: false
+            }
+        );
+
+        let string_mods = r#"{"keyboards":[{"name":"usb-kb","modifiers":["CTRL"]}]}"#;
+        assert_eq!(
+            parse_hyprland_held_modifiers(string_mods, None),
+            HeldModifiers {
+                super_meta: false,
+                alt: false,
+                ctrl: true
+            }
+        );
+
+        // Active non-default submap flags super_meta chord hazard even if devices JSON is empty.
+        assert_eq!(
+            parse_hyprland_held_modifiers("{}", Some("resize")),
+            HeldModifiers {
+                super_meta: true,
+                alt: false,
+                ctrl: false
+            }
+        );
     }
 }

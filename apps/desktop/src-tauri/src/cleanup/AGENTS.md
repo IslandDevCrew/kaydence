@@ -1,11 +1,13 @@
 # cleanup/ — The Differentiator (treat as core IP)
 
 ## Owns
-The Raw/Light/Full dial. Stage 1: deterministic rule engine (filler removal,
-repeated-word dedupe, punctuation/caps, spoken formatting tokens). Stage 2:
-self-correction collapse (rules first, constrained LLM assist in Light).
-Stage 3: Full-mode profile-prompt rewrite. LLM client (local Ollama or BYOK
-OpenAI-compatible). Prompt versioning under `prompts/`.
+The Raw/Light/Full dial. Stage 1–2 (`Light`, ADR-0026): non-generative `SpanCrf`
+token-sequence tagger + linear-chain CRF Viterbi decoder (`cleanup/span_crf.rs`)
+handling filler removal, immediate stutter dedupe, spoken formatting/punctuation
+commands, and self-correction repair retraction in `< 50 ms` on CPU without any
+external LLM daemon. Stage 3 (`Full`): opt-in profile-prompt rewrite (local
+Ollama or BYOK OpenAI-compatible when explicitly enabled by the user). Prompt
+versioning under `prompts/`.
 
 ## Does not own
 Per-app profile *selection* (profiles/ hands us the active profile),
@@ -13,10 +15,14 @@ dictionary replacements (dictionary/ runs after us), ASR.
 
 ## Invariants — these encode the product thesis, do not weaken them
 1. **Raw means untouched.** Dial=Raw bypasses this module entirely.
-2. **Light edits, never authors.** The constrained LLM pass must keep token
-   overlap with input above the configured threshold (default 0.7); below it,
-   discard the LLM output and ship rule-engine output. This is the structural
-   guard against pitfall P4 ("the soul is gone").
+2. **Light edits, never authors (ADR-0026).** `Light` runs exclusively through
+   non-generative token-level sequence tagging (`SpanTag`) and enforces
+   `span_crf::enforce_subset_invariant(raw, cleaned)` on every pass: every
+   lexical word in the output must be a strict ordered subsequence of the raw
+   ASR input (structural 0% word-hallucination guarantee inside `< 50 ms` CPU
+   budget). Any primary tagger failure or subset violation falls back immediately
+   to `DeterministicSpanTagger`. This is the structural guard against pitfall P4
+   ("the soul is gone") and eliminates the Ollama/1B-LLM latency/RAM trap.
 3. **Self-correction collapse keeps the corrected span:** "Tuesday, no wait,
    Friday" → "Friday". Marker lexicon lives in `rules/corrections.rs`,
    locale-aware, with a golden test per marker.
