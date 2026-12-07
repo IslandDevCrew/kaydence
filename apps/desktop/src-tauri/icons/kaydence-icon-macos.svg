@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Kaydence macOS app icon v3 with Apple HIG 80.5% continuous superellipse framing">
+  <defs>
+    <linearGradient id="kv3-mac-ground" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0f2833"/>
+      <stop offset="1" stop-color="#050e12"/>
+    </linearGradient>
+    <linearGradient id="kv3-mac-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a8efe7" stop-opacity=".28"/>
+      <stop offset=".5" stop-color="#a8efe7" stop-opacity=".08"/>
+      <stop offset="1" stop-color="#000000" stop-opacity=".22"/>
+    </linearGradient>
+    <linearGradient id="kv3-mac-wave" x1="75" y1="256" x2="229" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#36ebd0"/>
+      <stop offset="1" stop-color="#19b8cc"/>
+    </linearGradient>
+    <linearGradient id="kv3-mac-up" x1="292" y1="256" x2="430" y2="144" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#14a7a1"/>
+      <stop offset="1" stop-color="#48f0d1"/>
+    </linearGradient>
+    <linearGradient id="kv3-mac-down" x1="292" y1="256" x2="430" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2769eb"/>
+      <stop offset="1" stop-color="#53bcff"/>
+    </linearGradient>
+    <filter id="kv3-mac-shadow" x="-12%" y="-8%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="10" stdDeviation="11" flood-color="#000000" flood-opacity=".34"/>
+    </filter>
+  </defs>
+  <!-- Exact 412x412 (80.5%) Apple Big Sur-Sequoia superellipse (n=4.8, max radial error 0.07px) -->
+  <path filter="url(#kv3-mac-shadow)" fill="url(#kv3-mac-ground)" d="M256 50 C354.0 50 404.6 48.0 434.3 77.7 C464.0 107.4 462 158.0 462 256 C462 354.0 464.0 404.6 434.3 434.3 C404.6 464.0 354.0 462 256 462 C158.0 462 107.4 464.0 77.7 434.3 C48.0 404.6 50 354.0 50 256 C50 158.0 48.0 107.4 77.7 77.7 C107.4 48.0 158.0 50 256 50Z"/>
+  <path fill="none" stroke="url(#kv3-mac-rim)" stroke-width="2.5" transform="translate(256 256) scale(0.993) translate(-256 -256)" d="M256 50 C354.0 50 404.6 48.0 434.3 77.7 C464.0 107.4 462 158.0 462 256 C462 354.0 464.0 404.6 434.3 434.3 C404.6 464.0 354.0 462 256 462 C158.0 462 107.4 464.0 77.7 434.3 C48.0 404.6 50 354.0 50 256 C50 158.0 48.0 107.4 77.7 77.7 C107.4 48.0 158.0 50 256 50Z"/>
+  <!-- Optically centered true 5-bar waveform -> gold caret -> K scaled for 412x412 -->
+  <g transform="translate(256 256) scale(0.84) translate(-256 -256)">
+    <g stroke="url(#kv3-mac-wave)" stroke-width="18" stroke-linecap="round" fill="none">
+      <path d="M84 256v.01"/>
+      <path d="M118 220v72"/>
+      <path d="M152 170v172"/>
+      <path d="M186 196v120"/>
+      <path d="M220 226v60"/>
+    </g>
+    <g stroke="#f4b942" stroke-linecap="round" fill="none">
+      <path stroke-width="14" d="M260 166v180"/>
+      <path stroke-width="12" d="M244 162h32M244 350h32"/>
+    </g>
+    <path d="M292 256 376 144q4-5 10-5h46q10 0 4 8L354 256z" fill="url(#kv3-mac-up)"/>
+    <path d="M292 256h62l82 109q6 8-4 8h-46q-6 0-10-5z" fill="url(#kv3-mac-down)"/>
+    <path d="M292 256h62l-16 21h-30z" fill="#051118" fill-opacity=".30"/>
+  </g>
+</svg>

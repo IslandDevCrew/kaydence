@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Kaydence mark v3: a five-bar sound wave resolves into a gold text cursor that forms the stem of a K">
+  <defs>
+    <linearGradient id="kv3-m-ground" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d242e"/>
+      <stop offset="1" stop-color="#050e12"/>
+    </linearGradient>
+    <linearGradient id="kv3-m-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9fe8e0" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#9fe8e0" stop-opacity=".06"/>
+    </linearGradient>
+    <linearGradient id="kv3-m-wave" x1="75" y1="256" x2="229" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#36ebd0"/>
+      <stop offset="1" stop-color="#19b8cc"/>
+    </linearGradient>
+    <linearGradient id="kv3-m-up" x1="292" y1="256" x2="430" y2="144" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#14a7a1"/>
+      <stop offset="1" stop-color="#48f0d1"/>
+    </linearGradient>
+    <linearGradient id="kv3-m-down" x1="292" y1="256" x2="430" y2="368" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2769eb"/>
+      <stop offset="1" stop-color="#53bcff"/>
+    </linearGradient>
+  </defs>
+  <!-- Full-bleed / tight-margin Windows, Linux & web squircle (93.75%) -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#kv3-m-ground)"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="106.5" fill="none" stroke="url(#kv3-m-rim)" stroke-width="3"/>
+  <!-- True 5-bar acoustic input waveform (sw=18, pitch=34, gap=16) -->
+  <g stroke="url(#kv3-m-wave)" stroke-width="18" stroke-linecap="round" fill="none">
+    <path d="M84 256v.01"/>
+    <path d="M118 220v72"/>
+    <path d="M152 170v172"/>
+    <path d="M186 196v120"/>
+    <path d="M220 226v60"/>
+  </g>
+  <!-- Gold I-beam text cursor caret (sw=14 stem, sw=12 serifs; survives down to 32px) -->
+  <g stroke="#f4b942" stroke-linecap="round" fill="none">
+    <path stroke-width="14" d="M260 166v180"/>
+    <path stroke-width="12" d="M244 162h32M244 350h32"/>
+  </g>
+  <!-- Bold K chevron with clean open counter and faceted apex shadow -->
+  <path d="M292 256 376 144q4-5 10-5h46q10 0 4 8L354 256z" fill="url(#kv3-m-up)"/>
+  <path d="M292 256h62l82 109q6 8-4 8h-46q-6 0-10-5z" fill="url(#kv3-m-down)"/>
+  <path d="M292 256h62l-16 21h-30z" fill="#051118" fill-opacity=".30"/>
+</svg>

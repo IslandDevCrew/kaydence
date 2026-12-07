@@ -1,88 +1,130 @@
-import { type AppView, CockpitGlyph, type CockpitIcon } from "./CockpitChrome";
+import { BrandMarkV3, UiIcon, type UiIconName } from "./BrandMark";
+import type { NavSection, OsSkin, ThemePreference } from "../types/ipc";
 
-/**
- * LOCKED nav invariant — docs/design/DESIGN_LANGUAGE_V2_LOCK.md ("One NAV
- * constant"). Order and copy are fixed: Dictate, Whisper-Ahead, Cleanup,
- * Relay, Voiceprint, Conductor, Privacy, Dictionary, Analytics, Setup.
- * Do not reorder, rename, or fork this list per screen. Items without a
- * `view` are roadmap placeholders (rendered disabled with a phase badge)
- * because their screens have not shipped yet.
- */
-interface NavRailEntry {
-  icon: CockpitIcon;
+const NAV_ITEMS: ReadonlyArray<{
+  id: NavSection;
   label: string;
-  phase?: string;
-  view?: AppView;
-}
-
-export const NAV_RAIL_ITEMS: readonly NavRailEntry[] = [
-  { icon: "waveform", label: "Dictate", view: "Dictate" },
-  { icon: "waveform", label: "Whisper-Ahead", phase: "P3" },
-  { icon: "cleanup", label: "Cleanup", view: "Cleanup" },
-  { icon: "square", label: "Relay", phase: "P4" },
-  { icon: "waveform", label: "Voiceprint", phase: "P4" },
-  { icon: "cpu", label: "Conductor", phase: "P4" },
-  { icon: "privacy", label: "Privacy", view: "Privacy" },
-  { icon: "database", label: "Dictionary", phase: "P2" },
-  { icon: "history", label: "Analytics", phase: "P3" },
-  { icon: "settings", label: "Setup", view: "Setup" },
+  icon: UiIconName;
+  shortcut: string;
+}> = [
+  { id: "home", label: "Calm Home", icon: "home", shortcut: "1" },
+  { id: "lexicon", label: "Personal Lexicon", icon: "lexicon", shortcut: "2" },
+  { id: "doctor", label: "System Doctor", icon: "doctor", shortcut: "3" },
+  { id: "conductor", label: "Conductor Gate", icon: "conductor", shortcut: "4" },
+  { id: "history", label: "History & Settings", icon: "history", shortcut: "5" },
 ];
 
 export interface NavRailProps {
-  /** Currently active screen, so the matching item can render as selected. */
-  activeView: AppView;
+  activeSection: NavSection;
   appName: string;
-  /**
-   * Icon-rail footprint (126px, matches the existing Cleanup/Privacy shells).
-   * Defaults to true — every screen using this component today renders the
-   * compact treatment. Pass `false` to opt into the full 236px label rail
-   * from the locked reference if a future screen wants it.
-   */
-  compact?: boolean;
-  footerTitle: string;
-  markUrl: string;
-  /** Screen-switch callback — same shape as the `onNavigate` prop already
-   * threaded through DictateView/CleanupView/PrivacyView/FirstRunView. */
-  onNavigate: (view: AppView) => void;
-  privacySummary: string;
+  engineLabel: string;
+  heldCount: number;
+  osSkin: OsSkin;
+  themePref: ThemePreference;
+  onSelectSection: (section: NavSection) => void;
+  onChangeOsSkin: (skin: OsSkin) => void;
+  onChangeTheme: (theme: ThemePreference) => void;
 }
 
 export function NavRail({
-  activeView,
+  activeSection,
   appName,
-  compact = true,
-  footerTitle,
-  markUrl,
-  onNavigate,
-  privacySummary,
+  engineLabel,
+  heldCount,
+  osSkin,
+  themePref,
+  onSelectSection,
+  onChangeOsSkin,
+  onChangeTheme,
 }: NavRailProps): JSX.Element {
   return (
-    <aside className={compact ? "sidebar compact-sidebar" : "sidebar"} aria-label={`${appName} navigation`}>
-      <div className="brand-lockup">
-        <img className="brand-mark" src={markUrl} alt="" />
-        <div><strong>{appName}</strong><span>Local voice platform</span></div>
+    <aside className="kd-rail" aria-label={`${appName} primary navigation`}>
+      <div className="kd-brand">
+        <BrandMarkV3 className="kd-brand-icon" />
+        <div className="kd-brand-text">
+          <strong>{appName}</strong>
+          <span>Local voice · {engineLabel}</span>
+        </div>
       </div>
-      <nav className="nav-list">
-        {NAV_RAIL_ITEMS.map((item) => (
-          <button
-            aria-current={item.view === activeView ? "page" : undefined}
-            className={item.view === activeView ? "nav-item active" : "nav-item"}
-            disabled={!item.view}
-            key={item.label}
-            onClick={() => item.view && onNavigate(item.view)}
-            type="button"
-          >
-            <span className="nav-item-label">
-              <CockpitGlyph name={item.icon} />
-              <span>{item.label}</span>
-            </span>
-            {item.phase ? <small>{item.phase}</small> : null}
-          </button>
-        ))}
+
+      <nav className="kd-nav-list" aria-label="Sections">
+        {NAV_ITEMS.map((item) => {
+          const active = item.id === activeSection;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              aria-current={active ? "page" : undefined}
+              className={active ? "kd-nav-btn is-active" : "kd-nav-btn"}
+              onClick={() => onSelectSection(item.id)}
+            >
+              <span className="kd-nav-main">
+                <UiIcon name={item.icon} className="kd-nav-icon" />
+                <span>{item.label}</span>
+              </span>
+              {item.id === "home" && heldCount > 0 ? (
+                <span className="kd-nav-count" title="Held utterances ready for 1-click recovery">
+                  {heldCount}
+                </span>
+              ) : (
+                <span className="kd-nav-shortcut" aria-hidden="true">
+                  ⌥{item.shortcut}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </nav>
-      <div className="sidebar-card">
-        <span className="status-dot" aria-hidden="true" />
-        <div><strong>{footerTitle}</strong><p>{privacySummary}</p></div>
+
+      <div className="kd-rail-controls">
+        <div>
+          <div className="kd-control-group-label">Theme</div>
+          <div className="kd-mini-seg" role="group" aria-label="Color theme">
+            {(
+              [
+                ["dark", "Dark"],
+                ["light", "Light"],
+                ["system", "Auto"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={themePref === id}
+                onClick={() => onChangeTheme(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="kd-control-group-label">OS Skin</div>
+          <div className="kd-mini-seg" role="group" aria-label="Desktop OS skin">
+            {(
+              [
+                ["mac", "macOS"],
+                ["windows", "Win 11"],
+                ["linux", "Linux"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={osSkin === id}
+                onClick={() => onChangeOsSkin(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="kd-rail-trust">
+          <span className="kd-status-dot" aria-hidden="true" />
+          <span>No account · 0 egress · Ephemeral WAL</span>
+        </div>
       </div>
     </aside>
   );
