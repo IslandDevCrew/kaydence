@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Kaydence monochrome glyph v3 for macOS menu bar, Windows tray, and Linux Waybar">
+  <!-- 75% vertical fill (y=64..448 -> 13.5px tall @18px macOS menu bar, 12.0px @16px tray/Waybar) -->
+  <g fill="none" stroke="currentColor" stroke-linecap="round">
+    <path stroke-width="44" d="M64 202v108M136 124v264"/>
+    <path stroke-width="32" d="M216 96v320"/>
+    <path stroke-width="28" d="M188 86h56M188 426h56"/>
+  </g>
+  <path fill="currentColor" d="M268 256 376 64h92L360 256l108 192h-92z"/>
+</svg>
