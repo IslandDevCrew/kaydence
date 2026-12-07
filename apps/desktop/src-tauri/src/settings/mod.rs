@@ -105,6 +105,19 @@ pub struct UserSettingsFile {
     pub first_dictation_completed: bool,
     #[serde(default)]
     pub first_dictation_completed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_wal_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_focus_policy: Option<UnknownFocusPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_retention_days: Option<u16>,
+    #[serde(
+        default,
+        alias = "voiceprint",
+        alias = "voiceprint_enabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub personal_lexicon_enabled: Option<bool>,
 }
 
 impl Default for UserSettingsFile {
@@ -118,6 +131,10 @@ impl Default for UserSettingsFile {
             first_run_started_at_ms: None,
             first_dictation_completed: false,
             first_dictation_completed_at_ms: None,
+            ephemeral_wal_enabled: None,
+            unknown_focus_policy: None,
+            history_retention_days: None,
+            personal_lexicon_enabled: None,
         }
     }
 }
@@ -155,6 +172,11 @@ impl UserSettingsFile {
                 "completion timestamp requires completed=true",
             ));
         }
+        if let Some(days) = self.history_retention_days {
+            if days > 365 {
+                return Err(SettingsError::InvalidRetentionDays(days));
+            }
+        }
         Ok(())
     }
 }
@@ -189,13 +211,8 @@ impl SettingsStore {
 
     pub fn save(&self, settings: &UserSettingsFile) -> Result<(), SettingsStoreError> {
         settings.validate()?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(settings)?;
-        fs::write(&tmp, json)?;
-        fs::rename(tmp, &self.path)?;
+        crate::privacy_fs::write_private_file(&self.path, json.as_bytes())?;
         Ok(())
     }
 }
@@ -430,11 +447,36 @@ pub enum UnknownFocusPolicy {
     Refuse,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+impl UnknownFocusPolicy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "warn_and_allow" | "lenient" | "allow" => Some(Self::WarnAndAllow),
+            "refuse" | "strict" => Some(Self::Refuse),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivacySettings {
     pub history_retention_days: u16,
     pub local_context_enabled: bool,
     pub local_ocr_enabled: bool,
+    /// Zeroize and unlink WAV WAL files immediately after `Injected` (D9).
+    #[serde(default = "default_true")]
+    pub ephemeral_wal_enabled: bool,
+    /// Text-only Personal Lexicon (D4 — zero acoustic embeddings; legacy
+    /// `"voiceprint"` JSON key deserializes cleanly via serde alias).
+    #[serde(
+        default = "default_true",
+        alias = "voiceprint",
+        alias = "voiceprint_enabled"
+    )]
+    pub personal_lexicon_enabled: bool,
 }
 
 impl Default for PrivacySettings {
@@ -443,13 +485,15 @@ impl Default for PrivacySettings {
             history_retention_days: 30,
             local_context_enabled: false,
             local_ocr_enabled: false,
+            ephemeral_wal_enabled: true,
+            personal_lexicon_enabled: true,
         }
     }
 }
 
 impl PrivacySettings {
     fn validate(&self) -> Result<(), SettingsError> {
-        if !(1..=365).contains(&self.history_retention_days) {
+        if self.history_retention_days > 365 {
             return Err(SettingsError::InvalidRetentionDays(
                 self.history_retention_days,
             ));
@@ -1523,15 +1567,36 @@ mod tests {
     #[test]
     fn validation_rejects_invalid_privacy_shape() {
         let mut settings = AppSettings::default();
+        // 0-day retention is supported for zero-retention privacy posture (D9).
         settings.privacy.history_retention_days = 0;
+        assert_eq!(settings.validate(), Ok(()));
+
+        settings.privacy.history_retention_days = 366;
         assert_eq!(
             settings.validate(),
-            Err(SettingsError::InvalidRetentionDays(0))
+            Err(SettingsError::InvalidRetentionDays(366))
         );
 
         settings = AppSettings::default();
         settings.privacy.local_ocr_enabled = true;
         assert_eq!(settings.validate(), Err(SettingsError::OcrRequiresContext));
+    }
+
+    #[test]
+    fn legacy_voiceprint_json_alias_deserializes_to_personal_lexicon() {
+        let raw_file = r#"{"schema_version": 1, "voiceprint": false}"#;
+        let parsed: UserSettingsFile = serde_json::from_str(raw_file).unwrap();
+        assert_eq!(parsed.personal_lexicon_enabled, Some(false));
+
+        let raw_privacy = r#"{
+            "history_retention_days": 0,
+            "local_context_enabled": false,
+            "local_ocr_enabled": false,
+            "voiceprint": false
+        }"#;
+        let privacy: PrivacySettings = serde_json::from_str(raw_privacy).unwrap();
+        assert!(!privacy.personal_lexicon_enabled);
+        assert!(privacy.ephemeral_wal_enabled);
     }
 
     #[test]

@@ -1,58 +1,35 @@
-# ADR-0010: Pricing — one-time tiers + optional Harbor services
+# ADR-0010: Pricing & Open-Core Packaging — Sharpened Direction B+ (Free MIT Core + Paid Fleet/Conductor & Regulated Tiers)
 
 - **Status:** Accepted
-- **Date:** 2026-07-07
-- **PRD items affected:** PRD §6 (supersedes the pricing half of ADR-0008); enables Harbor references in P4 (Relay rendezvous, managed inference, hosted backup)
+- **Date:** 2026-07-07 (Amended 2026-12-07 per Operator Decisions D2, D3, D4)
+- **PRD items affected:** PRD §6, §12 (supersedes the pricing half of ADR-0008 and the July 2026 `$79` commodity-dictation Pro gate); pairs with ADR-0009 (Relay) and ADR-0027 (Conductor security)
 
 ## Context
-ADR-0008 set "free open-core + one-time Pro ~$59–79, no subscription." The v3
-plan keeps that spine but the product now has real recurring *server* costs it
-did not before: the Relay off-network **rendezvous** service, optional **managed
-cloud inference** (BYOK-skip convenience), and **hosted encrypted backup**. A
-pure one-time model would leave those features either unbuilt or dishonestly
-bundled. Meanwhile the category's wound is subscription fatigue ($96–144/yr
-incumbents), so *feature* subscriptions remain off the table. The rule that
-resolves the tension: **features are one-time; only services with recurring
-marginal cost may subscribe — and every service is self-hostable free.**
 
-## Decision
-Adopt **one-time feature tiers + an optional Harbor services subscription**, with
-the invariant that Harbor funds servers and never gates capability. Four tiers:
+ADR-0010 originally kept Core local dictation free under MIT (`$0`) while gating single-device cleanup/profiles/snippets/personalization behind a `$79` one-time Pro tier and bundling Relay + Conductor into a `$189` Captain tier alongside an optional `$6/mo` Harbor hosted-services plan.
 
-| Tier | Price | Contains | Job |
-|---|---|---|---|
-| **Core** | **$0** · MIT | Local dictation (Raw/Light), global hotkey, history, single device | Trust + distribution engine (open-source credibility) |
-| **Pro** | **$79 one-time** (launch $59) · per major version, free minors | Whisper-Ahead, per-app profiles, snippets, dictionary import, context reading, analytics, **Voiceprint** | Mass-market offer; pays for itself vs Wispr in ~6 months, then free forever |
-| **Captain** | **$189 one-time** · lifetime-everything | Pro for **all** future majors + **Relay** + **Conductor** + priority support | Superfan ceiling; anchors $79 as the easy choice |
-| **Harbor** | optional **~$6/mo or $60/yr** | Hosted services only: rendezvous relay (off-network sync), managed cloud inference, hosted encrypted backup | Honest recurring price for honest recurring cost; every service documented self-hostable free |
+By December 2026, market movement made gating single-device cleanup, profiles, or lexical correction behind `$79` untenable: free MIT tools (Handy, Hex v3.6.0 with 32 MB Span-CRF cleanup and correction learning) and low-cost cross-platform tools (Spokenly `$0` Free / `$39` lifetime Local+) ship single-device local dictation and cleanup for free or half that price, while Apple, Microsoft, Google, and OpenAI bundle baseline voice input. Meanwhile, **no product ships a zero-clipboard trust-grade native delivery engine paired with an end-to-end encrypted (`Noise_XX`) multi-machine Fleet/Tailnet/SSH voice control plane, a cryptographically bound 4-Tier physical Confirm Gate, and a BIPA-safe zero-biometric architecture.**
 
-**The generating rule (binds future pricing decisions):** a capability the user's
-own machine can perform is one-time; a service with ongoing marginal cost to *us*
-(a server we run) may be a subscription, and must ship with free self-host
-instructions so the subscription is convenience, never a lock.
+## Decision (Amended 2026-12-07 — Sharpened Direction B+)
 
-## Alternatives considered
-- **Feature subscription (industry default).** It *is* the fatigue we exist to
-  counter; corrodes the privacy-posture story (recurring billing invites recurring
-  data services). Rejected permanently.
-- **One-time only, no services.** Clean, but leaves Relay-off-LAN, managed
-  inference, and hosted backup unbuilt (no way to fund the servers). Rejected —
-  it forfeits real capability.
-- **Single $59–79 tier only (ADR-0008 as written).** Undershoots the superfan
-  willingness-to-pay and gives Relay/Conductor no home. Superseded by the
-  Core/Pro/Captain ladder here, which keeps the $79 mass entry *and* adds a
-  ceiling without raising it.
+1. **Make the entire single-device trust-grade dictation instrument `$0` MIT Open Core (`kaydence-core`).** Drop the `$79` paywall on single-machine cleanup, profiles, snippets, and **Personal Lexicon** (renamed from *Voiceprint*, D4) so nothing slows adoption or trust verification.
+2. **Monetize the multi-machine agent/fleet control plane and air-gapped regulated deployments**, keeping the generating rule intact: *capabilities your own machines perform are available one-time (with optional annual update pass); regulated team governance is per-seat; Harbor hosted services remain deferred until post-PMF recurring server demand exists.*
+
+| Tier | Price | License & Boundary | Contains | Job |
+|---|---|---|---|---|
+| **Core** | **$0** · MIT | Public MIT open-core (`LICENSE`) | Local 3-OS dictation (`Raw` + `<50 ms` `Span-CRF` `Light` cleanup), global hotkey, native zero-clipboard insertion, secure-field refusal, focus binding, ephemeral WAL + Held recovery, local SQLite history, per-app profiles, snippets, single-device **Personal Lexicon** (text-only, zero biometrics), redacted local diagnostics | Undisputed trust + distribution engine ("never leak, never lose, never lag") |
+| **Pro / Fleet** | **$59 launch / $79 one-time** per major (or **$49/yr** continuous updates) | Commercial multi-host extension crate/module boundary | Multi-machine E2E `Noise_XX` **Fleet Relay** over Tailscale/LAN/SSH (ADR-0009), multi-host **Conductor** agent voice plane with 4-Tier physical Confirm Gate & hash-chained JSONL audit log (ADR-0027), deterministic voice-to-schema macros, opt-in `Full` local SLM rewrite | Monetizes the uncontested multi-machine developer & agent-fleet wedge |
+| **Regulated / Team** | **$199 / seat / yr** | Commercial enterprise policy & compliance pack | Air-gapped zero-egress build, signed organizational policy manifests (enforced `UnknownFieldPolicy::Strict` + `0`-day ephemeral WAL), central tamper-evident audit export, BIPA / HIPAA / attorney-client privilege technical attestation | High-margin legal, healthcare, defense, and enterprise engineering teams |
+| **Harbor** *(Deferred)* | Deferred post-PMF | Self-hostable reference required before launch | Future optional hosted off-LAN rendezvous relay or encrypted backup only where IDC incurs recurring server cost; **never gates local or tailnet features** | Keeps Phase 0–2 100% focused on shipping desktop + fleet value with zero cloud ops drag |
+
+## Open-Core Architectural Boundary (D3)
+
+- **MIT Core (`apps/desktop/src-tauri` core pipeline + `LICENSE`):** Hotkeys, audio capture, ephemeral WAL, VAD, `AsrEngine` adapters, rule + Span-CRF cleanup, dictionary/snippets, **Personal Lexicon** (text-only), native 3-OS injection + secure-field refusal, local SQLite history, local 4-Tier Confirm Gate evaluator, and redacted diagnostics remain MIT open source and auditable line-by-line.
+- **Commercial Fleet / Regulated Boundary:** Multi-host `Noise_XX` Fleet Relay mesh orchestration, remote SSH/tailnet Conductor session routing, and signed enterprise admin policy enforcement live behind clean module/crate seams (`relay/`, multi-host `conductor` transport, enterprise policy verifier) with local offline license verification (zero accounts, zero telemetry, zero phone-home).
 
 ## Consequences
-- ADR-0008's pricing section is superseded by this ADR (naming decision in 0008
-  stands). PRD §6 updated to the four-tier table.
-- Feature gating is by one-time license tier (Core/Pro/Captain); **no feature ever
-  sits behind Harbor.** Voiceprint ships in Pro; Relay + Conductor in Captain.
-- Harbor requires billing + hosted-service infrastructure — but nothing in Harbor
-  blocks the desktop app, and each Harbor service must have a working self-host
-  path in-repo before it can be sold.
-- Gemma 3 1B (prediction, Windows-mid default) carries **Gemma Terms**, not
-  Apache — a **license review is required before any *paid* build bundles it**
-  (ADR-0007). Download-on-demand only until cleared.
-- License-key verification stays local/offline (no phone-home) to preserve the
-  zero-account posture (non-negotiable #1).
+
+- Single-device users get a complete, uncompromising daily-driver dictation tool under MIT with zero artificial "edit-tax" paywalls.
+- *Voiceprint* is retired permanently in favor of **Personal Lexicon** across code, docs, and UI (D4), backed by a strict UTF-8 lexical-only data plane (zero acoustic embeddings or biometric identifiers).
+- Harbor billing/server work is explicitly off the critical path until Core `0.1` and Conductor Fleet alpha prove daily retention.
+- Gemma 3 1B (Gemma Terms) remains download-on-demand behind `license_review_required: true` (`models/registry.json`); default shipped/recommended cleanup and ASR paths prefer MIT / Apache-2.0 artifacts.

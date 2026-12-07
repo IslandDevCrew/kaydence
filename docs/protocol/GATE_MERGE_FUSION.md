@@ -77,11 +77,20 @@ A ready workflow skeleton is at `docs/protocol/archipelago-gates.yml.template`
 When P1's evidence bundle is real, move it in and add its check to the required
 list in step 1.
 
-## Honest boundaries (state, never imply)
+## Honest boundaries & D6 anti-drift governance (amended 2026-12-07)
 
-- Required-CI + auto-merge removes the *manual* merge click — it does **not**
-  close **human gates** (P1-G4 visual signoff, ADR-0016 ship auth, ADR-0017
-  default-download). Those stay operator-only by design (interop §4).
+- Required-CI + auto-merge removes the *manual* merge click on non-ADR PRs — it does **not**
+  close **human gates** (ADRs touching non-negotiables, dependencies, network surfaces,
+  platform syscalls, or visual signoffs per `AGENTS.md` §7.5). Those require explicit
+  operator `go` (never a timed 72-hour silent auto-merge).
+- **Draft PRs do not auto-merge:** ensure validated PRs are marked Ready for Review once
+  their ADR human gate receives `go` so Gate-Merge Fusion can land them.
+- **Weekly 1-Page Decision Brief:** Pending ADR decisions are surfaced together in a single
+  1-page brief with exact SHAs and binary options so PRs never sit frozen invisibly.
+- **Core-Gate Priority (UI Micro-PR Freeze):** Whenever any P0/P1 engine, hotkey, delivery,
+  or security gate PR is open awaiting ADR sign-off or hardware verification, standalone
+  UI/copy/a11y micro-PRs pause until the core gate merges — preventing governance asymmetry
+  where trivial PRs auto-merge while load-bearing engine PRs queue.
 - A green gate proves the check passed on that run, on those runners — no more.
 - If a gate is flaky, fix the evidence or the check; never make it non-required
   to get a merge. That is the one move archipelago forbids.

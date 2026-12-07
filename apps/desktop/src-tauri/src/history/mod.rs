@@ -20,6 +20,8 @@ use std::{
 pub const HISTORY_DB_FILE: &str = "history.sqlite3";
 pub const SCHEMA_VERSION: i64 = 1;
 pub const EXPORTS_DIR: &str = "exports";
+/// Hard 24-hour audio retention ceiling for uninjected (`Held` / `Failed`) WAL files (D9).
+pub const MAX_HELD_AUDIO_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -84,15 +86,16 @@ struct HistorySessionExport {
 
 impl HistoryStore {
     pub fn open(app_data_dir: &Path) -> Result<Self, HistoryError> {
-        fs::create_dir_all(app_data_dir)?;
+        crate::privacy_fs::ensure_private_app_data_root(app_data_dir)?;
         Self::open_at(&app_data_dir.join(HISTORY_DB_FILE))
     }
 
     pub fn open_at(path: &Path) -> Result<Self, HistoryError> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            crate::privacy_fs::ensure_private_dir(parent)?;
         }
         let conn = Connection::open(path)?;
+        crate::privacy_fs::harden_existing_private_file(path)?;
         let store = Self {
             conn,
             path: Some(path.to_path_buf()),
@@ -214,13 +217,19 @@ impl HistoryStore {
         };
 
         let exports_dir = app_data_dir.join(EXPORTS_DIR);
-        fs::create_dir_all(&exports_dir)?;
+        crate::privacy_fs::ensure_private_dir(&exports_dir)?;
         let session_id = session_id_string(session_id);
         let json_path = exports_dir.join(format!("{session_id}.json"));
         let text_path = exports_dir.join(format!("{session_id}.txt"));
 
-        fs::write(&json_path, serde_json::to_string_pretty(&export)?)?;
-        fs::write(&text_path, render_session_text_export(&export))?;
+        crate::privacy_fs::write_private_file(
+            &json_path,
+            serde_json::to_string_pretty(&export)?.as_bytes(),
+        )?;
+        crate::privacy_fs::write_private_file(
+            &text_path,
+            render_session_text_export(&export).as_bytes(),
+        )?;
 
         Ok(ExportSessionOutcome {
             exported: true,
@@ -261,6 +270,7 @@ impl HistoryStore {
         let export_files_removed = remove_owned_dir_files(app_data_dir, EXPORTS_DIR)?;
 
         self.conn.execute("DELETE FROM sessions", [])?;
+        let _ = self.conn.execute_batch("VACUUM;");
 
         Ok(PurgeHistoryOutcome {
             sessions_deleted,
@@ -275,10 +285,93 @@ impl HistoryStore {
         app_data_dir: &Path,
     ) -> Result<RetentionSweepOutcome, HistoryError> {
         let now_ms = now_ms()?.max(0) as u64;
-        let retention_ms = Duration::from_secs(u64::from(retention_days.max(1)) * 24 * 60 * 60)
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        self.sweep_retention_before(now_ms.saturating_sub(retention_ms), app_data_dir)
+        let cutoff_ms = if retention_days == 0 {
+            now_ms.saturating_add(1)
+        } else {
+            let retention_ms = Duration::from_secs(u64::from(retention_days) * 24 * 60 * 60)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            now_ms.saturating_sub(retention_ms)
+        };
+        let mut outcome = self.sweep_retention_before(cutoff_ms, app_data_dir)?;
+        let audio_cutoff_ms = now_ms.saturating_sub(MAX_HELD_AUDIO_RETENTION_MS);
+        outcome.audio_files_removed +=
+            self.sweep_stale_audio_before(audio_cutoff_ms, app_data_dir)?;
+        Ok(outcome)
+    }
+
+    /// Enforce the 24-hour audio ceiling on `Held` / `Failed` sessions while
+    /// keeping transcript rows until `history_retention_days` expires (D9).
+    pub fn sweep_stale_audio_before(
+        &mut self,
+        audio_cutoff_ms: u64,
+        app_data_dir: &Path,
+    ) -> Result<usize, HistoryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, audio_path
+               FROM sessions
+              WHERE audio_path IS NOT NULL
+                AND COALESCE(started_ms, updated_ms, created_ms, 0) < ?1
+           ORDER BY session_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![sqlite_ms(audio_cutoff_ms)], |row| {
+                Ok(ExpiredSession {
+                    id: row.get(0)?,
+                    audio_path: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut removed = 0usize;
+        for row in rows {
+            if remove_safe_session_audio(row.audio_path.as_deref(), app_data_dir)? {
+                removed += 1;
+            }
+            self.conn.execute(
+                "UPDATE sessions SET audio_path = NULL WHERE session_id = ?1",
+                params![row.id],
+            )?;
+        }
+        removed += remove_expired_owned_dir_files(app_data_dir, "sessions", audio_cutoff_ms)?;
+        Ok(removed)
+    }
+
+    /// Clear `audio_path` on a session after ephemeral WAL zeroize+unlink.
+    pub fn clear_session_audio_path(&mut self, session_id: SessionId) -> Result<(), HistoryError> {
+        self.conn.execute(
+            "UPDATE sessions SET audio_path = NULL WHERE session_id = ?1",
+            params![session_id_string(session_id)],
+        )?;
+        Ok(())
+    }
+
+    /// List recent `Held` sessions that have not yet been recovered/injected.
+    pub fn list_held_sessions(&self, limit: usize) -> Result<Vec<HistorySession>, HistoryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.session_id,
+                    s.started_ms,
+                    s.target_app_id,
+                    s.target_app_name,
+                    s.audio_path,
+                    s.raw_text,
+                    s.clean_text,
+                    s.cleanup_dial_json,
+                    s.injected_method_json,
+                    s.held_reason_json,
+                    s.failed_stage_json,
+                    s.failed_error,
+                    COUNT(e.id) AS event_count
+               FROM sessions s
+          LEFT JOIN session_events e ON e.session_id = s.session_id
+              WHERE s.held_reason_json IS NOT NULL
+                AND s.injected_method_json IS NULL
+           GROUP BY s.session_id
+           ORDER BY s.updated_ms DESC, s.session_id DESC
+              LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], RawSessionRow::from_row)?;
+        rows.map(|row| HistorySession::try_from(row?)).collect()
     }
 
     pub fn sweep_retention_before(
@@ -471,6 +564,8 @@ impl HistoryStore {
         self.conn.execute_batch(
             "
             PRAGMA foreign_keys = ON;
+            PRAGMA secure_delete = ON;
+            PRAGMA temp_store = MEMORY;
 
             CREATE TABLE IF NOT EXISTS history_migrations (
                 version INTEGER PRIMARY KEY,
@@ -794,8 +889,7 @@ fn remove_safe_session_audio(
     let Some(audio_path) = safe_session_audio_path(audio_path, app_data_dir)? else {
         return Ok(false);
     };
-    fs::remove_file(audio_path)?;
-    Ok(true)
+    Ok(crate::privacy_fs::zeroize_and_remove_file(&audio_path)?)
 }
 
 fn safe_session_audio_path(
@@ -872,6 +966,9 @@ fn remove_owned_dir_files_matching(
     let mut removed = 0usize;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
+        if crate::privacy_fs::is_privacy_marker_file(&path) {
+            continue;
+        }
         if should_remove(&path)? && remove_owned_file(&path)? {
             removed += 1;
         }
@@ -897,6 +994,9 @@ fn canonical_owned_child_dir(
 }
 
 fn remove_owned_file(path: &Path) -> Result<bool, HistoryError> {
+    if crate::privacy_fs::is_privacy_marker_file(path) {
+        return Ok(false);
+    }
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
@@ -906,8 +1006,7 @@ fn remove_owned_file(path: &Path) -> Result<bool, HistoryError> {
     if !file_type.is_file() && !file_type.is_symlink() {
         return Ok(false);
     }
-    fs::remove_file(path)?;
-    Ok(true)
+    Ok(crate::privacy_fs::zeroize_and_remove_file(path)?)
 }
 
 fn file_modified_ms(path: &Path) -> Result<Option<u64>, HistoryError> {
@@ -1673,6 +1772,48 @@ mod tests {
         let session = store.get_session(id).unwrap().unwrap();
         assert_eq!(session.target_app, Some(app()));
         assert_eq!(session.event_count, 3);
+
+        let _ = fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn zero_day_retention_and_stale_audio_cap_sweep_immediately() {
+        let id = sid(77);
+        let app_data = temp_app_data("zero-day-sweep");
+        let sessions_dir = app_data.join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let audio_path = sessions_dir.join(format!("{}.wav", id.0));
+        fs::write(&audio_path, b"ephemeral audio").unwrap();
+
+        let mut store = HistoryStore::open(&app_data).unwrap();
+        let secure_delete: i64 = store
+            .conn
+            .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .unwrap();
+        assert!(secure_delete >= 1);
+
+        store
+            .record_events(&[
+                SessionEvent::Started {
+                    id,
+                    target_app: app(),
+                    at_ms: 100,
+                },
+                SessionEvent::AudioPersisted {
+                    id,
+                    wal_path: audio_path.display().to_string(),
+                },
+                SessionEvent::RawFinal {
+                    id,
+                    text: "zero day transcript".to_string(),
+                },
+            ])
+            .unwrap();
+
+        let outcome = store.sweep_retention(0, &app_data).unwrap();
+        assert_eq!(outcome.sessions_deleted, 1);
+        assert!(!audio_path.exists());
+        assert!(store.get_session(id).unwrap().is_none());
 
         let _ = fs::remove_dir_all(&app_data);
     }

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Kaydence records microphone audio locally for on-device speech-to-text dictation. Audio stays on your Mac and is never uploaded by default.</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Kaydence uses Accessibility to insert dictated text into your focused text field and automatically refuse password fields.</string>
+</dict>
+</plist>

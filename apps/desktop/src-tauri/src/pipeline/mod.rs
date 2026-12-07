@@ -35,6 +35,10 @@ pub trait CaptureProcessor {
 
     fn set_cleanup_dial(&mut self, cleanup_dial: CleanupDial);
 
+    fn set_dictionary_pass(&mut self, dictionary: dictionary::DictionaryPass) {
+        let _ = dictionary;
+    }
+
     fn process_capture(
         &mut self,
         summary: &audio::CaptureSessionSummary,
@@ -155,6 +159,11 @@ where
 
     fn set_cleanup_dial(&mut self, cleanup_dial: CleanupDial) {
         self.cleanup_dial = cleanup_dial;
+    }
+
+    fn set_dictionary_pass(&mut self, dictionary: dictionary::DictionaryPass) {
+        self.dictionary_hints = dictionary.bias_hints();
+        self.dictionary = dictionary;
     }
 
     fn process_capture(

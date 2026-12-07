@@ -136,12 +136,17 @@ URL, license, min-hardware. The app downloads on demand, verifies checksums,
 stores under app-data. **No weights in git.** ≥2 interchangeable local ASR
 models at all times (supply-chain/licensing hedge).
 
-## 8. Observability (local-only)
+## 8. Observability & Redacted Diagnostics (local-only, D11)
 
 Structured tracing (`tracing` crate) to a local rotating file, per-session
-timing spans matching the budget table. A "Diagnostics" panel in the UI reads
-the local log. Nothing is ever transmitted. `--bench` mode emits the timing
-table `scripts/bench.sh` consumes.
+timing spans matching the budget table. A "Permission & Hotkey Doctor" panel in
+the UI reads runtime permission/hotkey health and offers a one-click **Redacted
+Diagnostics Bundle** (`diagnostics/`): OS, CPU architecture, app/schema version,
+active engine/cleanup mode, hotkey backend, ephemeral WAL & memory policy flags,
+audio device count, and sanitized error codes — **strictly zero audio samples,
+zero transcripts, zero Personal Lexicon entries, and zero home-directory/PII
+paths**. Nothing is ever transmitted automatically. `--bench` mode emits the
+timing table `scripts/bench.sh` consumes.
 
 ## 6b. Whisper-Ahead: prediction + context (ADR-0005 / 0006 / 0007)
 
@@ -184,28 +189,43 @@ emit/consume events only.
 Aggregations power a local dashboard (words merged, offered-vs-merged acceptance,
 by app, model). Local-only, exportable, deletable.
 
-## 9. Flagship trio (P4 — ADR-0009, PRD P4-1..P4-9)
+## 9. Flagship trio (P4 — ADR-0009, ADR-0027, PRD P4-1..P4-9)
 
-Three post-beta modules, each structurally dependent on the local-first core so a
-cloud incumbent cannot copy them without abandoning its architecture. All obey the
+Three modules structurally dependent on the local-first core so a cloud
+incumbent cannot copy them without abandoning its architecture. All obey the
 event-contract coupling rule (§4) and the privacy line (non-negotiable #1).
 
-- **`voiceprint/` — on-device personalization (P4-1..P4-5).** Three layers:
-  corrections auto-learn into the dictionary (explicit confirm); the prediction
-  model is periodically **LoRA fine-tuned locally** on the user's merged/edited
-  history (idle/charging schedule, kill switch, one-tap reset, opt-in only);
-  proper nouns get acoustic biasing at recognition. The trained artifact is the
-  user's — exportable, inspectable, deletable, and carried E2E via Relay. Gate
-  (P4-5): a *measured* acceptance-rate lift vs. baseline or it does not advertise.
+- **`Personal Lexicon` (formerly `voiceprint/`) — text-only on-device personalization (P4-1..P4-5, D4).**
+  Operates strictly downstream of ASR text output on UTF-8 `(spoken, replacement, category)`
+  lexical entries (`lexicon.json`, `0600` private permissions, feeding `dictionary/`
+  replacements and recognition text prompt hints). **Hard zero-biometric boundary:**
+  never accesses raw audio waveforms, mel spectrograms, or speaker embeddings
+  (BIPA / CUBI / GDPR Art. 9 safe; backward-compatible deserialization preserves
+  `#[serde(alias = "voiceprint")]`). Gate (P4-5): a *measured* acceptance-rate
+  lift vs. baseline or it does not advertise.
 - **`relay/` — cross-device continuity (P4-6, P4-7; ADR-0009).** mDNS discovery +
-  SAS short-code pairing; Noise_XX E2E transport; CRDT sync of dictionary /
-  profiles / Voiceprint / analytics; optional self-hostable rendezvous for
+  SAS short-code pairing; `Noise_XX` E2E transport; CRDT sync of dictionary /
+  profiles / Personal Lexicon / analytics; optional self-hostable rendezvous for
   off-network. Gate (P4-2): ≤500 ms added latency on LAN, E2E, zero cloud.
   Crypto design is a critical decision path — operator review before build.
-- **`conductor/` — voice control plane (P4-8, P4-9).** Built-in MCP server + agent
-  targets (Claude Code, Cursor, terminals, custom); per-agent profiles + command
-  grammars; spoken command palette; **fleet mode** via Relay (speak on the Mac,
-  drive the agent on the Windows NUC). Absolute safety invariant: destructive
-  spoken actions (delete/send/pay/deploy) **never auto-execute** — every one
-  requires explicit confirm. Gate (P4-8): confirm-gate suite 100%; a single
-  auto-executed destructive command is a release blocker.
+- **`conductor/` — 4-Tier voice control plane (P4-8, P4-9; ADR-0027).** Local MCP
+  server (`stdio` / `0700`+`0600` UDS / owner-DACL Named Pipe; 5-check anti-DNS-rebinding
+  if HTTP) + multi-host Fleet mode via Relay. Enforces **Hardware PTT**,
+  **Zero-Voice-Confirm (`voiceConfirmAllowed: false`)**, Unicode BiDi/ANSI sanitization,
+  Hard-Forbidden Rust policy blocks, 4-Tier risk gating (`tier0_read`, `tier1_reversible`,
+  `tier2_mutate` w/ 500 ms arming, `tier3_destructive` w/ 500 ms arming + 800 ms hold),
+  JCS SHA-256 `canonicalHash` TOCTOU binding, and a tamper-evident SHA-256 hash-chained
+  local JSONL audit log (`conductor-audit.jsonl`). Gate (P4-8): confirm-gate suite 100%.
+
+## 10. Open-Core License & Module Boundary (D3, ADR-0010)
+
+Kaydence separates its MIT open-core desktop dictation engine from commercial
+multi-machine fleet and enterprise governance modules along strict Rust module/crate seams:
+
+| Layer | License | Modules / Scope |
+|---|---|---|
+| **`kaydence-core` (Single-Device Desktop)** | **MIT** (`LICENSE`) | `hotkeys/`, `audio/` (ephemeral WAL + Silero VAD), `engine/` (`AsrEngine` adapters), `cleanup/` (rules + `<50 ms` Span-CRF), `dictionary/` + single-device `Personal Lexicon`, `profiles/`, `inject/` (native 3-OS insertion + secure-field refusal + focus guard), `history/` (`0600` SQLite), `diagnostics/` (redacted zero-PII bundle), local `conductor/` 4-Tier Confirm Gate evaluator, and React/Tauri desktop shell |
+| **Pro / Fleet Extension** | Commercial (offline key, zero telemetry) | `relay/` (`Noise_XX` multi-machine mesh sync & remote audio/text continuity), multi-host `conductor` Tailscale/SSH agent routing, and voice-to-schema fleet macros |
+| **Regulated / Team Pack** | Commercial per-seat (air-gapped) | Signed organizational policy verifier (locked `UnknownFieldPolicy::Strict` + `0`-day ephemeral WAL), central hash-chained audit verification/export tooling, and compliance attestation bundle |
+
+Invariants across both open-core and commercial layers: **zero accounts required for core dictation, zero background telemetry, zero cloud screen capture, and zero network egress unless explicitly enabled and allowlisted in `scripts/network-allowlist.json`.**

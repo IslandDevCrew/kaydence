@@ -1,12 +1,12 @@
 name: ci
-# Cost-aware triggers (metered private-repo Actions; macOS bills ×10, Windows ×2):
-#   - push to main .......... Linux only (×1) — the cheap everyday gate
-#   - pull_request to main .. full 3-OS — the trust anchor before a merge
-#   - workflow_dispatch ..... full 3-OS, or Windows-only native visual proof
-# This keeps non-negotiable #5 (ADR-0011, 3-OS) intact where it matters — every
-# merge to main goes through a PR that runs all three — while heartbeat pushes
-# stop burning the ×10 macOS runner. Removing the old `on: [push, pull_request]`
-# also ends the duplicate-run waste (was 6 jobs per branch push, now Linux-only).
+# Hardened 3-OS CI pipeline (ADR-0011, ADR-0023, D5/D7/D12):
+#   - Least-privilege default GITHUB_TOKEN (`contents: read` only)
+#   - Explicit job timeouts, zero `curl | sh`, zero `npx --yes`, zero untrusted
+#     expression interpolation inside shell scripts
+#   - 3-OS permanent verification matrix (Ubuntu, Windows, macOS) + Arch/Debian
+#     container legs + Linux installer payload budget gate
+#   - Privacy, network egress, ADR status, commit-author identity (D12), x86 ISA
+#     baseline, and Windows MSVC /O2 optimization gates
 on:
   push:
     branches: [main]
@@ -20,29 +20,31 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 jobs:
-  # Emits the OS matrix. The repo is public, so Actions is unmetered — every push
-  # verifies all three OSes (non-negotiable #5 / ADR-0011). The Linux-only-on-push
-  # cost-saver from the private-repo billing crunch is retired. The one narrow
-  # exception is the manual windows_visual_proof dispatch (Windows-only, evidence).
   setup:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
       - id: pick
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WINDOWS_VISUAL_PROOF: ${{ inputs.windows_visual_proof }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.windows_visual_proof }}" = "true" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$WINDOWS_VISUAL_PROOF" = "true" ]; then
             echo 'matrix={"os":["windows-latest"]}' >> "$GITHUB_OUTPUT"
           else
             echo 'matrix={"os":["ubuntu-latest","windows-latest","macos-latest"]}' >> "$GITHUB_OUTPUT"
           fi
 
-  # Distro legs (ADR-0023): Arch Linux = Omarchy's base (the priority Linux
-  # target), Debian 12 = the Linux reference VM. Containers beside the required
-  # 3-OS matrix — they add signal without renaming any required check. The
-  # frontend + bash gates are distro-independent and stay on the Ubuntu leg.
+  # Distro legs (ADR-0023): Arch Linux = Omarchy's base, Debian 12 Bookworm =
+  # the Linux reference VM (using official rust:1-bookworm image so no `curl | sh`
+  # installer pipe is ever executed in CI).
   linux-distros:
     needs: setup
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof) }}
@@ -51,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ["archlinux:latest", "debian:bookworm"]
+        image: ["archlinux:latest", "rust:1-bookworm"]
     container: ${{ matrix.image }}
     env:
       GGML_NATIVE: "OFF"
@@ -64,18 +66,18 @@ jobs:
             webkit2gtk-4.1 gtk3 libayatana-appindicator librsvg alsa-lib at-spi2-core
           rustup default stable
           rustup component add rustfmt clippy
-      - name: system deps (Debian)
-        if: startsWith(matrix.image, 'debian')
+      - name: system deps (Debian Bookworm)
+        if: startsWith(matrix.image, 'rust:')
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates \
-            curl git pkg-config clang libclang-dev cmake lua5.4 \
+            git pkg-config clang libclang-dev cmake lua5.4 \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev libasound2-dev
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --component rustfmt,clippy
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup component add rustfmt clippy
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: fmt
         run: cargo fmt --all -- --check
         working-directory: apps/desktop/src-tauri
@@ -94,14 +96,6 @@ jobs:
           "$LUAC" -p apps/desktop/linux/omarchy/kaydence-bindings.lua
           bash -n apps/desktop/linux/arch/PKGBUILD
 
-  # Linux installers (ADR-0023): .deb + .rpm + AppImage with the shipped Linux
-  # ASR (asr-whisper), built on the oldest supported baseline (Ubuntu 22.04 —
-  # AppImages must be built on old glibc; current Arch's gdk-pixbuf also lacks
-  # the loader dir linuxdeploy's GTK plugin needs). The payload gate fails the
-  # job if any package ships more than kaydence + kaydence-ctl, misses the
-  # Omarchy snippet/desktop entry, or exceeds its installer budget: .deb/.rpm
-  # < 60 MB; AppImage < 100 MB (it bundles WebKitGTK; operator decision
-  # 2026-09-26, ADR-0023).
   linux-bundles:
     needs: setup
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof) }}
@@ -124,13 +118,27 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf \
             libfuse2 file clang libclang-dev cmake libarchive-tools
-      - name: install
+      - name: install workspace deps
         run: pnpm install --frozen-lockfile
+      - name: install pinned Tauri CLI (--ignore-scripts, no npx --yes)
+        shell: bash
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund \
+            --prefix "$RUNNER_TEMP/tauri-cli" @tauri-apps/cli@2.11.5
       - name: build installers (deb, rpm, AppImage)
         working-directory: apps/desktop
-        run: npx --yes @tauri-apps/cli@2.11.5 build --features asr-whisper --bundles deb,rpm,appimage
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/tauri-cli/node_modules/.bin/tauri" build \
+            --features asr-whisper --bundles deb,rpm,appimage
       - name: payload gate
         run: bash scripts/check-linux-packages.sh target/release/bundle --require-appimage
+      - name: portable x86 ISA baseline gate (K-21)
+        shell: bash
+        run: |
+          if [ -x scripts/verify-x86-isa-baseline.sh ]; then
+            bash scripts/verify-x86-isa-baseline.sh
+          fi
       - name: upload installers
         uses: actions/upload-artifact@v4
         with:
@@ -144,21 +152,17 @@ jobs:
 
   build-test:
     needs: setup
+    timeout-minutes: 60
     env:
-      # Do not let whisper.cpp bind shipped adapter checks or proof binaries to
-      # whichever instruction set happens to back the hosted runner.
       GGML_NATIVE: "OFF"
     strategy:
       fail-fast: false
-      # non-negotiable #5 (ADR-0011) — 3-OS, permanent — enforced on every PR to
-      # main and on ordinary manual dispatch. The explicit Windows visual-proof
-      # dispatch is evidence-only and follows a green 3-OS merge parent. Linux
-      # needs display-server + injection deps; Wayland/X11 injection tests run
-      # headless where possible.
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Windows PowerShell harness contracts
         if: runner.os == 'Windows'
         shell: pwsh
@@ -174,9 +178,6 @@ jobs:
         run: corepack enable
         shell: bash
         env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: "0" }
-      # --- Linux system deps (P0-T5, ADR-0011): Tauri 2.x webview + tray +
-      #     gtk-layer-shell for the HUD overlay (ADR-0004 study). CANNOT be
-      #     verified on the current macOS-only host — waived-pending-infra. ---
       - name: linux deps
         if: runner.os == 'Linux'
         run: |
@@ -194,10 +195,10 @@ jobs:
         run: cargo fmt --all -- --check
         working-directory: apps/desktop/src-tauri
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: apps/desktop/src-tauri
       - name: test
-        run: cargo test --all
+        run: cargo test --locked --all
         working-directory: apps/desktop/src-tauri
       - name: select shipped ASR feature
         shell: bash
@@ -209,12 +210,19 @@ jobs:
           fi
       - name: clippy shipped ASR adapter
         shell: bash
-        run: cargo clippy --all-targets --features "$KAYDENCE_SHIPPED_ASR_FEATURE" -- -D warnings
+        run: cargo clippy --locked --all-targets --features "$KAYDENCE_SHIPPED_ASR_FEATURE" -- -D warnings
         working-directory: apps/desktop/src-tauri
       - name: test shipped ASR adapter
         shell: bash
-        run: cargo test --all-targets --features "$KAYDENCE_SHIPPED_ASR_FEATURE"
+        run: cargo test --locked --all-targets --features "$KAYDENCE_SHIPPED_ASR_FEATURE"
         working-directory: apps/desktop/src-tauri
+      - name: Windows MSVC /O2 optimization gate (Issue #59)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [ -x scripts/verify-windows-o2.sh ]; then
+            bash scripts/verify-windows-o2.sh
+          fi
       # --- Frontend (pnpm workspace) ---
       - name: install
         shell: bash
@@ -230,12 +238,21 @@ jobs:
       - name: network audit (non-negotiable #1)
         shell: bash
         run: bash scripts/audit-network.sh
-      - name: privacy posture (P1-P0-7)
+      - name: privacy posture (P1-P0-7 + D4 zero-biometric)
         shell: bash
         run: bash scripts/check-privacy-posture.sh --check
       - name: ADR status (P0-G7)
         shell: bash
         run: bash scripts/check-adr-status.sh
+      - name: commit author identity gate (D12)
+        shell: bash
+        run: bash scripts/check-commit-authors.sh
+      - name: x86 ISA baseline contract (K-21)
+        shell: bash
+        run: |
+          if [ -x scripts/verify-x86-isa-baseline.sh ]; then
+            bash scripts/verify-x86-isa-baseline.sh
+          fi
       - name: latency budget (root §5)
         shell: bash
         run: bash scripts/bench.sh --check
@@ -250,7 +267,7 @@ jobs:
             "Frontend build failed with exit code $LASTEXITCODE." | Set-Content (Join-Path $output "build-failure.txt")
             exit $LASTEXITCODE
           }
-          cargo build --release --features custom-protocol,asr-whisper --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo build --locked --release --features custom-protocol,asr-whisper --manifest-path apps/desktop/src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) {
             "Native release build failed with exit code $LASTEXITCODE." | Set-Content (Join-Path $output "build-failure.txt")
             exit $LASTEXITCODE
