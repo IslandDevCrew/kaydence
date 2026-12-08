@@ -191,7 +191,7 @@ jobs:
             KAYDENCE_REQUIRE_O2_EVIDENCE=1 bash scripts/verify-windows-o2.sh target/release
           fi
           if [ -x scripts/verify-x86-isa-baseline.sh ]; then
-            bash scripts/verify-x86-isa-baseline.sh target/release
+            bash scripts/verify-x86-isa-baseline.sh target
           fi
       - name: Azure Trusted Signing via OIDC (when configured)
         if: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' }}
@@ -289,7 +289,7 @@ jobs:
       - name: portable x86 ISA baseline gate (K-21)
         run: |
           if [ -x scripts/verify-x86-isa-baseline.sh ]; then
-            bash scripts/verify-x86-isa-baseline.sh target/release
+            bash scripts/verify-x86-isa-baseline.sh target
           fi
       - name: generate SHA256SUMS (Linux)
         run: |

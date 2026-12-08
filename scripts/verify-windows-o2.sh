@@ -35,10 +35,32 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
   exit 0
 fi
 
+resolve_python() {
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; sys.exit(0)" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo "FAIL: working python3/python interpreter not found" >&2
+  return 2
+}
+
+to_py_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 run_check() {
   local target_dir="$1"
-  python3 - "$target_dir" <<'PY'
-import pathlib, re, sys
+  local py py_target
+  py="$(resolve_python)"
+  py_target="$(to_py_path "$target_dir")"
+  "$py" - "$py_target" <<'PY'
+import os, pathlib, re, sys
 
 target_dir = pathlib.Path(sys.argv[1])
 build_root = target_dir / "build"
@@ -72,7 +94,12 @@ overall_ok = False
 errors = []
 
 for wdir in whisper_dirs:
-    tlogs = sorted(wdir.rglob("CL.command.*.tlog"))
+    tlogs = []
+    for root, _dirs, files in os.walk(wdir):
+        for fname in files:
+            if fname.startswith("CL.command.") and fname.endswith(".tlog"):
+                tlogs.append(pathlib.Path(root) / fname)
+    tlogs.sort()
     ninja_file = wdir / "build.ninja"
 
     if tlogs:
@@ -162,11 +189,13 @@ PY
 }
 
 self_test() {
-  local tmp
+  local tmp py py_tmp
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/kaydence-o2-check.XXXXXX")"
   trap 'rm -rf "$tmp"' RETURN
+  py="$(resolve_python)"
+  py_tmp="$(to_py_path "$tmp")"
 
-  python3 - "$tmp" <<'PY'
+  "$py" - "$py_tmp" <<'PY'
 import pathlib, sys
 
 root = pathlib.Path(sys.argv[1])

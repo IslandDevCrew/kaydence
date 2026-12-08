@@ -147,7 +147,7 @@ jobs:
         shell: bash
         run: |
           if [ -x scripts/verify-x86-isa-baseline.sh ]; then
-            bash scripts/verify-x86-isa-baseline.sh target/release
+            bash scripts/verify-x86-isa-baseline.sh target
           fi
       - name: upload installers
         uses: actions/upload-artifact@v4
@@ -181,7 +181,8 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass `
             -File tests/windows-arm64-build-contract.ps1
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: rustfmt, clippy }
+        with:
+          components: rustfmt, clippy
       - uses: actions/setup-node@v4
         with: { node-version: lts/* }
       - name: enable pnpm

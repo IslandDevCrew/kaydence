@@ -4191,9 +4191,13 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
     // even when the X11 grab is refused.
     install_control_socket(app.handle(), &runtime, started);
     let compositor = hotkeys::control::compositor_hotkey_status();
-    let mut macos_tcc_fallback_notice: Option<String> = None;
-    match handle.register_shortcut(app.handle(), shortcut) {
-        Ok(()) => handle.set_primary_shortcut(shortcut),
+    let macos_tcc_fallback_notice: Option<String> = match handle
+        .register_shortcut(app.handle(), shortcut)
+    {
+        Ok(()) => {
+            handle.set_primary_shortcut(shortcut);
+            None
+        }
         #[cfg(target_os = "macos")]
         Err(err) if shortcut.key == tauri_plugin_global_shortcut::Code::AltRight => {
             // ADR-0025: gracefully fall back to TCC-free Carbon bindings
@@ -4215,7 +4219,7 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
             if let Some(fb) = registered_fallback {
                 let msg = format!("{err} (active TCC-free fallback: {fb})");
                 eprintln!("{} {msg}", settings::APP_NAME);
-                macos_tcc_fallback_notice = Some(msg);
+                Some(msg)
             } else {
                 return Err(err.into());
             }
@@ -4223,6 +4227,7 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
         // On Wayland a compositor binding replaces the grab entirely.
         Err(err) if compositor == hotkeys::control::CompositorHotkey::Bound => {
             eprintln!("Kaydence native hotkey grab unavailable ({err}); compositor binding active");
+            None
         }
         Err(err) => {
             return Err(
@@ -4232,7 +4237,7 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
                 },
             );
         }
-    }
+    };
     if let Some(override_shortcut) = cleanup_override_shortcut {
         match handle.register_shortcut(app.handle(), override_shortcut) {
             Ok(()) => handle.set_cleanup_override_shortcut(Some(override_shortcut)),

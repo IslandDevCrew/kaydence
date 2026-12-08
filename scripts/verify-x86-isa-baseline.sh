@@ -38,11 +38,33 @@ case "${1:-}" in
     ;;
 esac
 
+resolve_python() {
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; sys.exit(0)" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo "FAIL: working python3/python interpreter not found" >&2
+  return 2
+}
+
+to_py_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 verify_target() {
   local target_path="$1"
   local allow_avx2="${2:-0}"
-  python3 - "$target_path" "$allow_avx2" <<'PY'
-import pathlib, re, shutil, subprocess, sys
+  local py py_target
+  py="$(resolve_python)"
+  py_target="$(to_py_path "$target_path")"
+  "$py" - "$py_target" "$allow_avx2" <<'PY'
+import os, pathlib, re, shutil, subprocess, sys
 
 target = pathlib.Path(sys.argv[1])
 allow_avx2 = sys.argv[2] == "1"
@@ -73,9 +95,22 @@ errors = []
 checked = 0
 
 if target.is_dir():
-    caches = sorted(target.rglob("whisper-rs-sys-*/out/build/CMakeCache.txt"))
-    if not caches and (target / "CMakeCache.txt").is_file():
-        caches = [target / "CMakeCache.txt"]
+    caches = []
+    flag_files = []
+    for root, _dirs, files in os.walk(target):
+        root_path = pathlib.Path(root)
+        in_whisper = any(part.startswith("whisper-rs-sys-") for part in root_path.parts)
+        for fname in files:
+            fpath = root_path / fname
+            if fname == "CMakeCache.txt" and (in_whisper or root_path == target):
+                caches.append(fpath)
+            elif in_whisper and (
+                fname in ("flags.make", "build.ninja")
+                or (fname.startswith("CL.command.") and fname.endswith(".tlog"))
+            ):
+                flag_files.append(fpath)
+    caches.sort()
+    flag_files.sort()
     for cache in caches:
         checked += 1
         text = cache.read_text(encoding="utf-8", errors="replace")
@@ -90,11 +125,6 @@ if target.is_dir():
                         f"(K-21 INS_ENB=ON trap; pass portable GGML_*=OFF flags or --allow-avx2 for explicit x86-64-v3 SKUs)"
                     )
 
-    flag_files = (
-        sorted(target.rglob("whisper-rs-sys-*/out/build/**/flags.make"))
-        + sorted(target.rglob("whisper-rs-sys-*/out/build/build.ninja"))
-        + sorted(target.rglob("whisper-rs-sys-*/out/build/**/CL.command.*.tlog"))
-    )
     for ff in flag_files:
         checked += 1
         raw = ff.read_bytes()
@@ -132,7 +162,8 @@ elif target.is_file():
             errors.append(f"{target}: found AVX/AVX2/FMA instruction or YMM register '{hit.group(1)}' in portable baseline binary")
 
 if checked == 0:
-    print(f"FAIL: no whisper-rs-sys CMakeCache/flag artifacts found under {target}", file=sys.stderr)
+    top_entries = sorted(p.name for p in target.iterdir())[:20] if target.is_dir() else []
+    print(f"FAIL: no whisper-rs-sys CMakeCache/flag artifacts found under {target} (entries={top_entries})", file=sys.stderr)
     sys.exit(2)
 
 if errors:

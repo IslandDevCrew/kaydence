@@ -75,19 +75,23 @@ pub fn build_system_doctor_report(
     let arch = std::env::consts::ARCH.to_string();
     let first_run = &snapshot.settings.first_run;
 
-    let mut accessibility_granted = first_run
+    let base_accessibility_granted = first_run
         .permission_requirements
         .iter()
         .find(|req| req.id == "accessibility")
         .map(|req| req.state == FirstRunPermissionState::Ready)
         .unwrap_or_else(|| !cfg!(target_os = "macos"));
-    let mut effective_secure_input = secure_input_active;
     #[cfg(target_os = "macos")]
-    {
+    let (accessibility_granted, effective_secure_input) = {
         let tcc = crate::hotkeys::macos::preflight_tcc();
-        accessibility_granted = accessibility_granted || tcc.accessibility_trusted;
-        effective_secure_input = effective_secure_input || tcc.secure_input_active;
-    }
+        (
+            base_accessibility_granted || tcc.accessibility_trusted,
+            secure_input_active || tcc.secure_input_active,
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (accessibility_granted, effective_secure_input) =
+        (base_accessibility_granted, secure_input_active);
 
     let microphone_granted = first_run.microphone_permission_ready
         || first_run

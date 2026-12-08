@@ -597,7 +597,7 @@ fn write_clipboard_text(
         .map_err(|e| InjectError(format!("Windows clipboard allocation failed: {e}")))?;
     let locked = unsafe { GlobalLock(global) };
     if locked.is_null() {
-        let _ = unsafe { GlobalFree(global) };
+        let _ = unsafe { GlobalFree(Some(global)) };
         return Err(InjectError(
             "Windows clipboard allocation could not be locked".to_string(),
         ));
@@ -608,7 +608,7 @@ fn write_clipboard_text(
     }
     // On success the system owns the allocation; on failure we must free it.
     if let Err(e) = unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0))) } {
-        let _ = unsafe { GlobalFree(global) };
+        let _ = unsafe { GlobalFree(Some(global)) };
         return Err(InjectError(format!("Windows clipboard write failed: {e}")));
     }
     if exclude_from_history {
@@ -637,7 +637,7 @@ fn set_clipboard_dword_format(format_name: &str, value: u32) {
     };
     let locked = unsafe { GlobalLock(global) };
     if locked.is_null() {
-        let _ = unsafe { GlobalFree(global) };
+        let _ = unsafe { GlobalFree(Some(global)) };
         return;
     }
     unsafe {
@@ -645,7 +645,7 @@ fn set_clipboard_dword_format(format_name: &str, value: u32) {
         let _ = GlobalUnlock(global);
     }
     if unsafe { SetClipboardData(fmt, Some(HANDLE(global.0))) }.is_err() {
-        let _ = unsafe { GlobalFree(global) };
+        let _ = unsafe { GlobalFree(Some(global)) };
     }
 }
 
