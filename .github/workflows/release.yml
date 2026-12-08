@@ -193,15 +193,33 @@ jobs:
           if [ -x scripts/verify-x86-isa-baseline.sh ]; then
             bash scripts/verify-x86-isa-baseline.sh target
           fi
+      - name: configure Azure Trusted Signing (when secrets configured)
+        shell: bash
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+        run: |
+          if [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_TENANT_ID" ] && [ -n "$AZURE_SUBSCRIPTION_ID" ] \
+            && [ -n "$AZURE_TRUSTED_SIGNING_ENDPOINT" ] && [ -n "$AZURE_TRUSTED_SIGNING_ACCOUNT" ] \
+            && [ -n "$AZURE_TRUSTED_SIGNING_PROFILE" ]; then
+            echo "AZURE_SIGNING_ENABLED=1" >> "$GITHUB_ENV"
+          else
+            echo "::notice::Azure Trusted Signing secrets not fully configured; leaving Windows rehearsal bundle unsigned."
+            echo "AZURE_SIGNING_ENABLED=0" >> "$GITHUB_ENV"
+          fi
       - name: Azure Trusted Signing via OIDC (when configured)
-        if: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' }}
+        if: env.AZURE_SIGNING_ENABLED == '1'
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: sign Windows artifacts with Azure Trusted Signing
-        if: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' }}
+        if: env.AZURE_SIGNING_ENABLED == '1'
         uses: azure/trusted-signing-action@v0.5.1
         with:
           endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}

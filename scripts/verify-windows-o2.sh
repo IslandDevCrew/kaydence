@@ -63,17 +63,36 @@ run_check() {
 import os, pathlib, re, sys
 
 target_dir = pathlib.Path(sys.argv[1])
-build_root = target_dir / "build"
-if not build_root.is_dir():
-    print(f"FAIL: cargo build directory not found: {build_root}", file=sys.stderr)
+in_gha = os.environ.get("GITHUB_ACTIONS") == "true"
+
+def emit_fail(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr)
+    if in_gha:
+        print(f"::error::{msg}", file=sys.stdout)
+
+if not target_dir.is_dir():
+    emit_fail(f"cargo target directory not found: {target_dir}")
     sys.exit(2)
 
-whisper_dirs = sorted(
-    p for p in build_root.glob("whisper-rs-sys-*/out/build")
-    if p.is_dir()
-)
+build_root = target_dir / "build"
+if build_root.is_dir():
+    whisper_dirs = sorted(
+        p for p in build_root.glob("whisper-rs-sys-*/out/build")
+        if p.is_dir()
+    )
+else:
+    whisper_dirs = []
+    for root, dirs, _files in os.walk(target_dir):
+        rp = pathlib.Path(root)
+        if rp.name.startswith("whisper-rs-sys-"):
+            cand = rp / "out" / "build"
+            if cand.is_dir():
+                whisper_dirs.append(cand)
+            dirs[:] = []
+    whisper_dirs.sort()
+
 if not whisper_dirs:
-    print(f"FAIL: no whisper-rs-sys-*/out/build directory found under {build_root}", file=sys.stderr)
+    emit_fail(f"no whisper-rs-sys-*/out/build directory found under {target_dir}")
     sys.exit(2)
 
 REQUIRED_TARGETS = ("ggml-cpu", "ggml-base", "whisper")
@@ -177,11 +196,11 @@ for wdir in whisper_dirs:
 
 if errors:
     for err in errors:
-        print(f"FAIL: {err}", file=sys.stderr)
+        emit_fail(err)
     sys.exit(1)
 
 if not overall_ok:
-    print("FAIL: no valid optimized whisper-rs-sys build artifacts verified", file=sys.stderr)
+    emit_fail("no valid optimized whisper-rs-sys build artifacts verified")
     sys.exit(1)
 
 print("RESULT: PASS — Windows whisper.cpp release optimization (/O2) verified.")
