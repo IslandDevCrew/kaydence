@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Kaydence mark v3 small optical cut (16 to 32 px)">
+  <defs>
+    <linearGradient id="kv3-s-ground" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d242e"/>
+      <stop offset="1" stop-color="#050e12"/>
+    </linearGradient>
+    <linearGradient id="kv3-s-wave" x1="72" y1="256" x2="176" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#36ebd0"/>
+      <stop offset="1" stop-color="#1cb6cf"/>
+    </linearGradient>
+    <linearGradient id="kv3-s-up" x1="274" y1="256" x2="442" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#14a7a1"/>
+      <stop offset="1" stop-color="#48f0d1"/>
+    </linearGradient>
+    <linearGradient id="kv3-s-down" x1="274" y1="256" x2="442" y2="384" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2769eb"/>
+      <stop offset="1" stop-color="#53bcff"/>
+    </linearGradient>
+  </defs>
+  <!-- Full-bleed container (96.9%) so zero diameter is wasted at 16px and 24px -->
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#kv3-s-ground)"/>
+  <!-- Two bold wave bars (sw=40 -> 1.25px @16px, 2.5px @32px) -->
+  <g stroke="url(#kv3-s-wave)" stroke-width="40" stroke-linecap="round" fill="none">
+    <path d="M92 214v84"/>
+    <path d="M156 156v200"/>
+  </g>
+  <!-- Gold I-beam cursor WITH preserved serifs so cursor metaphor holds at 16-24px -->
+  <g stroke="#f4b942" stroke-linecap="round" fill="none">
+    <path stroke-width="30" d="M228 148v216"/>
+    <path stroke-width="24" d="M204 142h48M204 370h48"/>
+  </g>
+  <!-- Bold high-contrast K chevron -->
+  <path d="M274 256 368 128h74L348 256z" fill="url(#kv3-s-up)"/>
+  <path d="M274 256h74l94 128h-74z" fill="url(#kv3-s-down)"/>
+</svg>

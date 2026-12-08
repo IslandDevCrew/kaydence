@@ -24,6 +24,14 @@ pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod uinput;
 
+// Hyprland focus identity (parsing is pure/cross-platform; socket I/O Linux-only)
+// and per-injection XKB keymaps (pure) — ADR-0023.
+pub mod hyprland;
+pub mod xkb;
+
+#[cfg(target_os = "linux")]
+pub mod wayland_vk;
+
 #[cfg(target_os = "windows")]
 pub mod windows;
 
@@ -73,7 +81,51 @@ pub enum UnknownFieldPolicy {
     Strict,
 }
 
-/// Outcome of the secure-field gate.
+impl UnknownFieldPolicy {
+    pub fn from_focus_policy(policy: crate::settings::UnknownFocusPolicy) -> Self {
+        match policy {
+            crate::settings::UnknownFocusPolicy::WarnAndAllow => Self::Lenient,
+            crate::settings::UnknownFocusPolicy::Refuse => Self::Strict,
+        }
+    }
+}
+
+/// Cross-platform check for OS-wide secure keyboard entry mode (macOS Carbon
+/// `IsSecureEventInputEnabled()`, active during `sudo`/`ssh`/1Password prompts).
+pub fn is_platform_secure_input_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_secure_event_input_enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Copy text to the user's clipboard on explicit recovery action, optionally
+/// marking it concealed/excluded from clipboard history managers.
+pub fn copy_text_to_clipboard(text: &str, concealed: bool) -> Result<(), InjectError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::copy_text_to_clipboard(text, concealed)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::copy_text_to_clipboard(text, concealed)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::copy_text_to_clipboard(text, concealed)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (text, concealed);
+        Err(InjectError(
+            "clipboard copy unavailable on this platform".to_string(),
+        ))
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     /// Proceed. `verified` is false when secure-field status could not be
@@ -364,7 +416,10 @@ pub type PlatformTextInjector = macos::MacOsTextInjector;
 #[cfg(target_os = "windows")]
 pub type PlatformTextInjector = windows::WindowsTextInjector;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+pub type PlatformTextInjector = linux::LinuxTextInjector;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub type PlatformTextInjector = UnimplementedInjector;
 
 /// The current platform's injector. Platforms without an approved backend use
@@ -380,14 +435,16 @@ pub fn platform_injector() -> PlatformTextInjector {
         windows::WindowsTextInjector
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        let platform = if cfg!(target_os = "linux") {
-            "Linux"
-        } else {
-            "unknown"
-        };
-        UnimplementedInjector { platform }
+        linux::LinuxTextInjector::detect()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        UnimplementedInjector {
+            platform: "unknown",
+        }
     }
 }
 
@@ -435,6 +492,20 @@ mod tests {
         assert_eq!(
             decide_secure(FieldKind::Unknown, UnknownFieldPolicy::Strict),
             PolicyDecision::Refuse(HoldReason::SecureField)
+        );
+    }
+
+    #[test]
+    fn settings_unknown_focus_policy_maps_to_unknown_field_policy() {
+        assert_eq!(
+            UnknownFieldPolicy::from_focus_policy(
+                crate::settings::UnknownFocusPolicy::WarnAndAllow
+            ),
+            UnknownFieldPolicy::Lenient
+        );
+        assert_eq!(
+            UnknownFieldPolicy::from_focus_policy(crate::settings::UnknownFocusPolicy::Refuse),
+            UnknownFieldPolicy::Strict
         );
     }
 
@@ -741,10 +812,12 @@ mod tests {
         assert!(injector.delivered.is_empty());
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    // Exercises the placeholder type directly: calling `platform_injector()`
+    // here would drive the REAL backend — on a Linux desktop that types into
+    // whatever window is focused (ADR-0023).
     #[test]
     fn placeholder_backend_refuses_and_reports_no_caps() {
-        let mut inj = platform_injector();
+        let mut inj = UnimplementedInjector { platform: "test" };
         assert_eq!(inj.caps().keystroke, KeystrokeChannel::None);
         assert_eq!(inj.focused_field(), FieldKind::NoTarget);
         assert!(inj.insert_native("x").is_err());

@@ -9,25 +9,28 @@
 use std::path::{Path, PathBuf};
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(desktop)]
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::sync::Mutex;
-#[cfg(desktop)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(desktop)]
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub mod events;
+pub mod privacy_fs;
 
 pub mod audio;
 pub mod bench;
 pub mod cleanup;
+pub mod conductor;
 pub mod context;
+pub mod diagnostics;
 pub mod dictionary;
 pub mod engine;
 pub mod history;
 pub mod hotkeys;
 pub mod inject;
+pub mod lexicon;
 pub mod models;
 pub mod pipeline;
 pub mod prediction;
@@ -38,6 +41,268 @@ use crate::events::CleanupDial;
 
 pub fn run_bench_json() -> Result<String, bench::BenchError> {
     bench::run_bench_json()
+}
+
+/// Live event channel emitted to the capsule/HUD whenever dictation state transitions.
+pub const SESSION_STATE_EVENT: &str = "kaydence://session-state";
+
+/// Transient in-memory lifetime (15 seconds) for Secure-Field refused utterances (D9).
+pub const SECURE_REFUSAL_TTL_MS: u64 = 15_000;
+
+/// Hourly background retention sweep cadence (D9).
+#[cfg(desktop)]
+const RETENTION_SWEEP_INTERVAL_SECS: u64 = 60 * 60;
+
+/// Live 10-state capsule snapshot shared across `get_capsule_state` and
+/// `"kaydence://session-state"` events.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapsuleStateSnapshot {
+    pub state: String,
+    pub text: Option<String>,
+    pub raw_text: Option<String>,
+    pub reason: Option<String>,
+    pub rms: Option<f32>,
+    pub latency_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+    pub utterance_id: Option<String>,
+}
+
+impl Default for CapsuleStateSnapshot {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            text: None,
+            raw_text: None,
+            reason: None,
+            rms: None,
+            latency_ms: None,
+            expires_at_ms: None,
+            utterance_id: None,
+        }
+    }
+}
+
+/// Held or Secure-Field refused utterance surfaced to the capsule recovery UI.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldUtteranceDto {
+    pub id: String,
+    pub text: String,
+    pub raw_text: String,
+    pub reason: String,
+    pub status: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub transient_only: bool,
+    pub target_app: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransientRecoveryAction {
+    CopyClipboard,
+    KeepHeldInMemory,
+    DeliverAndConsume,
+}
+
+/// Thread-safe live capsule state + transient in-memory Secure-Field refusal buffer
+/// + lock-free control-socket status mirror.
+#[derive(Debug)]
+pub struct CapsuleStateStore {
+    snapshot: Mutex<CapsuleStateSnapshot>,
+    transient_refused: Mutex<Vec<HeldUtteranceDto>>,
+    /// Lock-free status byte for `kaydence-ctl record status` (`0=idle`, `1=recording`, `2=finalizing`).
+    control_status: AtomicU8,
+}
+
+impl Default for CapsuleStateStore {
+    fn default() -> Self {
+        Self {
+            snapshot: Mutex::new(CapsuleStateSnapshot::default()),
+            transient_refused: Mutex::new(Vec::new()),
+            control_status: AtomicU8::new(0),
+        }
+    }
+}
+
+impl CapsuleStateStore {
+    pub fn snapshot(&self, now_ms: u64) -> CapsuleStateSnapshot {
+        self.prune_expired(now_ms);
+        let mut guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.state == "refused"
+            && guard
+                .expires_at_ms
+                .is_some_and(|expires_at| expires_at <= now_ms)
+        {
+            *guard = CapsuleStateSnapshot::default();
+        }
+        guard.clone()
+    }
+
+    pub fn set_snapshot(&self, next: CapsuleStateSnapshot) -> CapsuleStateSnapshot {
+        let code = match next.state.as_str() {
+            "arming" | "listening" => 1,
+            "processing" => 2,
+            _ => 0,
+        };
+        self.control_status.store(code, AtomicOrdering::Release);
+        let mut guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = next.clone();
+        next
+    }
+
+    pub fn set_control_status_label(&self, label: &str) {
+        let code = match label {
+            "recording" => 1,
+            "finalizing" => 2,
+            _ => 0,
+        };
+        self.control_status.store(code, AtomicOrdering::Release);
+    }
+
+    pub fn control_status_label(&self) -> &'static str {
+        match self.control_status.load(AtomicOrdering::Acquire) {
+            1 => "recording",
+            2 => "finalizing",
+            _ => "idle",
+        }
+    }
+
+    pub fn record_transient_refusal(&self, entry: HeldUtteranceDto) -> CapsuleStateSnapshot {
+        let now_ms = entry.created_at_ms;
+        self.prune_expired(now_ms);
+        let snap = CapsuleStateSnapshot {
+            state: "refused".to_string(),
+            text: Some(entry.text.clone()),
+            raw_text: Some(entry.raw_text.clone()),
+            reason: Some(entry.reason.clone()),
+            rms: None,
+            latency_ms: None,
+            expires_at_ms: entry.expires_at_ms,
+            utterance_id: Some(entry.id.clone()),
+        };
+        let mut items = self
+            .transient_refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        items.retain(|existing| existing.id != entry.id);
+        items.insert(0, entry);
+        drop(items);
+        self.set_snapshot(snap)
+    }
+
+    pub fn list_transient(&self, now_ms: u64) -> Vec<HeldUtteranceDto> {
+        self.prune_expired(now_ms);
+        self.transient_refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn resolve_transient_recovery(
+        &self,
+        id: &str,
+        copy_to_clipboard: bool,
+        now_ms: u64,
+    ) -> Option<(HeldUtteranceDto, TransientRecoveryAction)> {
+        self.prune_expired(now_ms);
+        let mut items = self
+            .transient_refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pos = items.iter().position(|item| item.id == id)?;
+        let is_refused = items[pos].status == "refused";
+
+        if copy_to_clipboard {
+            if is_refused {
+                let entry = items.remove(pos);
+                drop(items);
+                self.clear_if_matching_utterance(id);
+                Some((entry, TransientRecoveryAction::CopyClipboard))
+            } else {
+                let entry = items[pos].clone();
+                Some((entry, TransientRecoveryAction::CopyClipboard))
+            }
+        } else if is_refused {
+            // `[Keep held]` in memory for this session (clears the 15s countdown
+            // while remaining transient-only — still never written to SQLite).
+            items[pos].expires_at_ms = None;
+            items[pos].status = "held".to_string();
+            let entry = items[pos].clone();
+            drop(items);
+            let mut snap = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if snap.utterance_id.as_deref() == Some(id) {
+                snap.state = "held".to_string();
+                snap.expires_at_ms = None;
+            }
+            Some((entry, TransientRecoveryAction::KeepHeldInMemory))
+        } else {
+            // Already held in memory -> consume and deliver (`Recover & Paste`).
+            let entry = items.remove(pos);
+            drop(items);
+            self.clear_if_matching_utterance(id);
+            Some((entry, TransientRecoveryAction::DeliverAndConsume))
+        }
+    }
+
+    pub fn discard_transient(&self, id: &str, now_ms: u64) -> bool {
+        self.prune_expired(now_ms);
+        let mut items = self
+            .transient_refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = items.len();
+        items.retain(|item| item.id != id);
+        let removed = items.len() < before;
+        drop(items);
+        if removed {
+            self.clear_if_matching_utterance(id);
+        }
+        removed
+    }
+
+    fn clear_if_matching_utterance(&self, id: &str) {
+        let mut snap = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if snap.utterance_id.as_deref() == Some(id) {
+            *snap = CapsuleStateSnapshot::default();
+        }
+    }
+
+    fn prune_expired(&self, now_ms: u64) {
+        let mut items = self
+            .transient_refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        items.retain(|item| item.expires_at_ms.map_or(true, |exp| exp > now_ms));
+    }
+}
+
+#[cfg(desktop)]
+fn emit_capsule_state<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    snapshot: &CapsuleStateSnapshot,
+) {
+    let _ = app.emit(SESSION_STATE_EVENT, snapshot);
+}
+
+fn any_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 /// Initial app/config snapshot for the presentation layer.
@@ -653,7 +918,271 @@ fn play_history_audio(
 }
 
 #[tauri::command]
-fn purge_history(app: tauri::AppHandle) -> Result<history::PurgeHistoryOutcome, String> {
+fn purge_history(
+    app: tauri::AppHandle,
+    capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
+) -> Result<history::PurgeHistoryOutcome, String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        capsule
+            .transient_refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let idle = capsule.set_snapshot(CapsuleStateSnapshot::default());
+        emit_capsule_state(&app, &idle);
+        let mut store =
+            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
+        store
+            .purge_all(&app_data_dir)
+            .map_err(|err| err.to_string())
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, capsule);
+        Ok(history::PurgeHistoryOutcome {
+            sessions_deleted: 0,
+            audio_files_removed: 0,
+            export_files_removed: 0,
+        })
+    }
+}
+
+#[tauri::command]
+fn get_capsule_state(
+    capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
+) -> Result<CapsuleStateSnapshot, String> {
+    Ok(capsule.snapshot(any_unix_ms()))
+}
+
+#[tauri::command]
+fn list_held_utterances(
+    app: tauri::AppHandle,
+    capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
+) -> Result<Vec<HeldUtteranceDto>, String> {
+    let mut out = capsule.list_transient(any_unix_ms());
+
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        let store = history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
+        let held_sessions = store
+            .list_held_sessions(20)
+            .map_err(|err| err.to_string())?;
+        for session in held_sessions {
+            if out.iter().any(|item| item.id == session.id) {
+                continue;
+            }
+            let raw_text = session.raw_text.clone().unwrap_or_default();
+            let text = session
+                .clean_text
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| raw_text.clone());
+            if text.trim().is_empty() {
+                continue;
+            }
+            let reason = match session.held_reason {
+                Some(events::HoldReason::SecureField) => "secure_field",
+                Some(events::HoldReason::NoTarget) => "no_focus",
+                Some(events::HoldReason::FocusChanged) => "focus_changed",
+                None => "held",
+            }
+            .to_string();
+            out.push(HeldUtteranceDto {
+                id: session.id,
+                text,
+                raw_text,
+                reason,
+                status: "held".to_string(),
+                created_at_ms: session.started_ms.unwrap_or_else(any_unix_ms),
+                expires_at_ms: None,
+                transient_only: false,
+                target_app: session.target_app.map(|a| a.name),
+            });
+        }
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+    }
+
+    Ok(out)
+}
+
+#[tauri::command]
+fn recover_held_utterance(
+    app: tauri::AppHandle,
+    capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
+    id: String,
+    copy_to_clipboard: Option<bool>,
+) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("Utterance id cannot be empty".to_string());
+    }
+    let should_copy = copy_to_clipboard.unwrap_or(true);
+    let now_ms = any_unix_ms();
+
+    // 1. Check transient in-memory Secure-Field buffer first.
+    if let Some((entry, action)) = capsule.resolve_transient_recovery(trimmed, should_copy, now_ms)
+    {
+        match action {
+            TransientRecoveryAction::CopyClipboard => {
+                inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                #[cfg(desktop)]
+                {
+                    let snap = capsule.snapshot(now_ms);
+                    emit_capsule_state(&app, &snap);
+                }
+            }
+            TransientRecoveryAction::KeepHeldInMemory => {
+                #[cfg(desktop)]
+                {
+                    let snap = capsule.snapshot(now_ms);
+                    emit_capsule_state(&app, &snap);
+                }
+            }
+            TransientRecoveryAction::DeliverAndConsume => {
+                #[cfg(desktop)]
+                {
+                    let mut injector = inject::platform_injector();
+                    let outcome = inject::inject_committed_text(
+                        &mut injector,
+                        events::SessionId::new(ulid::Ulid::new()),
+                        &entry.text,
+                        inject::UnknownFieldPolicy::Lenient,
+                        false,
+                    );
+                    if !matches!(outcome, events::SessionEvent::Injected { .. }) {
+                        inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                    }
+                    let snap = capsule.set_snapshot(CapsuleStateSnapshot {
+                        state: "delivered".to_string(),
+                        text: Some(entry.text.clone()),
+                        raw_text: None,
+                        reason: None,
+                        rms: None,
+                        latency_ms: None,
+                        expires_at_ms: None,
+                        utterance_id: Some(trimmed.to_string()),
+                    });
+                    emit_capsule_state(&app, &snap);
+                }
+                #[cfg(not(desktop))]
+                {
+                    inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                }
+            }
+        }
+        return Ok(entry.text);
+    }
+
+    // 2. Otherwise recover a persisted non-secure Held utterance from SQLite.
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let session_id = parse_history_session_id(trimmed)?;
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        let mut store =
+            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
+        let session = store
+            .get_session(session_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("Held utterance not found: {trimmed}"))?;
+        let text = session
+            .clean_text
+            .or(session.raw_text)
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Held utterance has no transcript text".to_string())?;
+
+        if should_copy {
+            // Copy to clipboard without consuming the Held card (matches preview IPC).
+            inject::copy_text_to_clipboard(&text, false).map_err(|err| err.0)?;
+        } else {
+            // `Recover & Paste` / `Paste here`: inject into focused target (falling
+            // back to clipboard when focus is inside Kaydence), resolve the Held
+            // session in SQLite, and emit `"delivered"`.
+            let mut injector = inject::platform_injector();
+            let outcome = inject::inject_committed_text(
+                &mut injector,
+                session_id,
+                &text,
+                inject::UnknownFieldPolicy::Lenient,
+                false,
+            );
+            let method = match outcome {
+                events::SessionEvent::Injected { method, .. } => method,
+                _ => {
+                    inject::copy_text_to_clipboard(&text, false).map_err(|err| err.0)?;
+                    events::InjectMethod::ClipboardRestore
+                }
+            };
+            store
+                .record_event(&events::SessionEvent::Injected {
+                    id: session_id,
+                    method,
+                })
+                .map_err(|err| err.to_string())?;
+            let snap = capsule.set_snapshot(CapsuleStateSnapshot {
+                state: "delivered".to_string(),
+                text: Some(text.clone()),
+                raw_text: None,
+                reason: None,
+                rms: None,
+                latency_ms: None,
+                expires_at_ms: None,
+                utterance_id: Some(trimmed.to_string()),
+            });
+            emit_capsule_state(&app, &snap);
+        }
+        Ok(text)
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Err(format!("Held utterance not found: {trimmed}"))
+    }
+}
+
+#[tauri::command]
+fn discard_held_utterance(
+    app: tauri::AppHandle,
+    capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
+    id: String,
+) -> Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("Utterance id cannot be empty".to_string());
+    }
+    let now_ms = any_unix_ms();
+    if capsule.discard_transient(trimmed, now_ms) {
+        #[cfg(desktop)]
+        {
+            let snap = capsule.snapshot(now_ms);
+            emit_capsule_state(&app, &snap);
+        }
+        return Ok(());
+    }
+
     #[cfg(desktop)]
     {
         use tauri::Manager;
@@ -665,18 +1194,320 @@ fn purge_history(app: tauri::AppHandle) -> Result<history::PurgeHistoryOutcome, 
         let mut store =
             history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
         store
-            .purge_all(&app_data_dir)
+            .delete_session_and_audio(trimmed, &app_data_dir)
+            .map_err(|err| err.to_string())?;
+        capsule.clear_if_matching_utterance(trimmed);
+        let snap = capsule.snapshot(now_ms);
+        emit_capsule_state(&app, &snap);
+        Ok(())
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn list_personal_lexicon(app: tauri::AppHandle) -> Result<Vec<lexicon::LexiconEntryDto>, String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        lexicon::PersonalLexiconStore::new(&app_data_dir)
+            .list()
             .map_err(|err| err.to_string())
     }
 
     #[cfg(not(desktop))]
     {
         let _ = app;
-        Ok(history::PurgeHistoryOutcome {
-            sessions_deleted: 0,
-            audio_files_removed: 0,
-            export_files_removed: 0,
-        })
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+fn upsert_personal_lexicon_entry(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, HotkeyRuntimeHandle>,
+    spoken: String,
+    replacement: String,
+    category: Option<String>,
+) -> Result<lexicon::LexiconEntryDto, String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        let store = lexicon::PersonalLexiconStore::new(&app_data_dir);
+        let entry = store
+            .upsert(&spoken, &replacement, category.as_deref())
+            .map_err(|err| err.to_string())?;
+        if let Ok(pass) = store.to_dictionary_pass() {
+            runtime.apply_dictionary_pass(pass);
+        }
+        Ok(entry)
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, runtime, spoken, replacement, category);
+        Err("Personal Lexicon requires the desktop runtime".to_string())
+    }
+}
+
+#[tauri::command]
+fn delete_personal_lexicon_entry(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, HotkeyRuntimeHandle>,
+    id: String,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        let store = lexicon::PersonalLexiconStore::new(&app_data_dir);
+        store.delete(&id).map_err(|err| err.to_string())?;
+        if let Ok(pass) = store.to_dictionary_pass() {
+            runtime.apply_dictionary_pass(pass);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, runtime, id);
+        Err("Personal Lexicon requires the desktop runtime".to_string())
+    }
+}
+
+#[tauri::command]
+fn get_system_doctor_report(
+    state: tauri::State<'_, RuntimeSnapshot>,
+    runtime: tauri::State<'_, HotkeyRuntimeHandle>,
+) -> Result<diagnostics::SystemDoctorReport, String> {
+    apply_hotkey_first_run_proof_to_snapshot(&state, runtime.take_first_run_proof());
+    apply_platform_permission_proofs_to_snapshot(&state, &inject::platform_permission_proofs());
+    let snapshot = state.snapshot();
+    Ok(diagnostics::build_system_doctor_report(
+        &snapshot,
+        inject::is_platform_secure_input_active(),
+    ))
+}
+
+#[tauri::command]
+fn export_redacted_diagnostics(
+    state: tauri::State<'_, RuntimeSnapshot>,
+    runtime: tauri::State<'_, HotkeyRuntimeHandle>,
+) -> Result<diagnostics::RedactedDiagnosticsBundle, String> {
+    use cpal::traits::HostTrait as _;
+
+    apply_hotkey_first_run_proof_to_snapshot(&state, runtime.take_first_run_proof());
+    apply_platform_permission_proofs_to_snapshot(&state, &inject::platform_permission_proofs());
+    let snapshot = state.snapshot();
+    let audio_device_count = cpal::default_host()
+        .input_devices()
+        .map(|devices| devices.count())
+        .unwrap_or(0);
+    Ok(diagnostics::build_redacted_diagnostics_bundle(
+        &snapshot,
+        audio_device_count,
+    ))
+}
+
+#[tauri::command]
+fn evaluate_conductor_proposal(
+    command_summary: String,
+    raw_command: String,
+    target_host: Option<String>,
+) -> Result<conductor::ConductorProposalEvaluation, String> {
+    let host = target_host.unwrap_or_else(|| "local".to_string());
+    conductor::evaluate_proposal(&command_summary, &raw_command, &host)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn record_conductor_decision(
+    app: tauri::AppHandle,
+    proposal_id: String,
+    canonical_hash: String,
+    tier: String,
+    approved: bool,
+    summary: Option<String>,
+    target_host: Option<String>,
+) -> Result<conductor::ConductorAuditEntry, String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        conductor::ConductorAuditStore::new(&app_data_dir)
+            .record_decision(
+                &proposal_id,
+                &canonical_hash,
+                &tier,
+                approved,
+                summary.as_deref(),
+                target_host.as_deref(),
+            )
+            .map_err(|err| err.to_string())
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (
+            app,
+            proposal_id,
+            canonical_hash,
+            tier,
+            approved,
+            summary,
+            target_host,
+        );
+        Err("Conductor audit log requires the desktop runtime".to_string())
+    }
+}
+
+#[tauri::command]
+fn list_conductor_audit_log(
+    app: tauri::AppHandle,
+) -> Result<Vec<conductor::ConductorAuditEntry>, String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        conductor::ConductorAuditStore::new(&app_data_dir)
+            .list()
+            .map_err(|err| err.to_string())
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+fn set_ephemeral_wal(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RuntimeSnapshot>,
+    runtime: tauri::State<'_, HotkeyRuntimeHandle>,
+    enabled: bool,
+) -> Result<settings::AppSnapshot, String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        state.set_settings_store(&app_data_dir);
+        if let Some(store) = state.settings_store() {
+            let mut persisted = store.load().map_err(|err| err.to_string())?;
+            persisted.ephemeral_wal_enabled = Some(enabled);
+            store.save(&persisted).map_err(|err| err.to_string())?;
+        }
+        runtime.apply_ephemeral_wal(enabled);
+        Ok(state.apply_ephemeral_wal(enabled))
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, runtime);
+        Ok(state.apply_ephemeral_wal(enabled))
+    }
+}
+
+#[tauri::command]
+fn set_unknown_focus_policy(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RuntimeSnapshot>,
+    runtime: tauri::State<'_, HotkeyRuntimeHandle>,
+    policy: String,
+) -> Result<settings::AppSnapshot, String> {
+    let parsed = settings::UnknownFocusPolicy::parse(&policy)
+        .ok_or_else(|| format!("Invalid unknown focus policy: {policy}"))?;
+
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        state.set_settings_store(&app_data_dir);
+        if let Some(store) = state.settings_store() {
+            let mut persisted = store.load().map_err(|err| err.to_string())?;
+            persisted.unknown_focus_policy = Some(parsed);
+            store.save(&persisted).map_err(|err| err.to_string())?;
+        }
+        runtime.apply_unknown_focus_policy(parsed);
+        Ok(state.apply_unknown_focus_policy(parsed))
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, runtime);
+        Ok(state.apply_unknown_focus_policy(parsed))
+    }
+}
+
+#[tauri::command]
+fn set_history_retention_days(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RuntimeSnapshot>,
+    days: u16,
+) -> Result<settings::AppSnapshot, String> {
+    if days > 365 {
+        return Err(settings::SettingsError::InvalidRetentionDays(days).to_string());
+    }
+
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|err| format!("App data directory unavailable: {err}"))?;
+        state.set_settings_store(&app_data_dir);
+        if let Some(store) = state.settings_store() {
+            let mut persisted = store.load().map_err(|err| err.to_string())?;
+            persisted.history_retention_days = Some(days);
+            store.save(&persisted).map_err(|err| err.to_string())?;
+        }
+        if let Ok(mut history_store) = history::HistoryStore::open(&app_data_dir) {
+            let _ = history_store.sweep_retention(days, &app_data_dir);
+        }
+        Ok(state.apply_history_retention_days(days))
+    }
+
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(state.apply_history_retention_days(days))
     }
 }
 
@@ -698,9 +1529,9 @@ fn export_first_run_proof_plan_to_app_data(
 ) -> Result<settings::FirstRunProofExportOutcome, FirstRunProofExportError> {
     let plan = settings::first_run_proof_plan(snapshot, generated_at_ms);
     let exports_dir = app_data_dir.join(history::EXPORTS_DIR);
-    std::fs::create_dir_all(&exports_dir)?;
+    privacy_fs::ensure_private_dir(&exports_dir)?;
     let json_path = exports_dir.join("first-run-proof-plan.json");
-    std::fs::write(&json_path, serde_json::to_string_pretty(&plan)?)?;
+    privacy_fs::write_private_file(&json_path, serde_json::to_string_pretty(&plan)?.as_bytes())?;
 
     Ok(settings::FirstRunProofExportOutcome {
         exported: true,
@@ -732,6 +1563,13 @@ struct HotkeyRuntimeHandle {
     primary_shortcut: Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
     #[cfg(desktop)]
     cleanup_override_shortcut: Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
+    /// Outcome of starting the native Right-Alt / Right-Option listener
+    /// (Windows Raw Input ADR-0022; macOS CGEventTap ADR-0025); `None` until install tried.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    native_listener: Mutex<Option<Result<(), String>>>,
+    /// Retains the dedicated macOS `CFRunLoop` tap handle for the process lifetime.
+    #[cfg(target_os = "macos")]
+    macos_tap_handle: Mutex<Option<hotkeys::macos::RightOptionHandle>>,
 }
 
 #[cfg(desktop)]
@@ -798,6 +1636,138 @@ impl HotkeyRuntimeHandle {
             return Some(HotkeyShortcutRole::CleanupOverride);
         }
         None
+    }
+
+    /// The role a Right-Alt / Right-Option press currently maps to, via the same
+    /// bound shortcuts the plugin path uses, so rebinding works unchanged
+    /// (Windows Raw Input ADR-0022; macOS CGEventTap ADR-0025).
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    fn right_alt_role(&self, shift: bool) -> Option<HotkeyShortcutRole> {
+        use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+
+        let mods = shift.then_some(Modifiers::SHIFT);
+        self.shortcut_role(&Shortcut::new(mods, Code::AltRight))
+    }
+
+    /// Register with the OS plugin, or confirm the native listener that owns
+    /// this binding instead (ADR-0022).
+    fn register_shortcut<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        shortcut: tauri_plugin_global_shortcut::Shortcut,
+    ) -> Result<(), String> {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+        if served_by_native_listener(&shortcut) {
+            return self.native_listener_status();
+        }
+        app.global_shortcut()
+            .register(shortcut)
+            .map_err(|err| err.to_string())
+    }
+
+    fn unregister_shortcut<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        shortcut: tauri_plugin_global_shortcut::Shortcut,
+    ) -> Result<(), String> {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+        if served_by_native_listener(&shortcut) {
+            return Ok(());
+        }
+        app.global_shortcut()
+            .unregister(shortcut)
+            .map_err(|err| err.to_string())
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn native_listener_status(&self) -> Result<(), String> {
+        self.native_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| Err("Right-Alt listener has not started".to_string()))
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    fn native_listener_status(&self) -> Result<(), String> {
+        Err("no native hotkey listener on this platform".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_right_alt_listener(
+        &self,
+        app: tauri::AppHandle,
+        runtime: Arc<Mutex<HotkeyRuntime>>,
+        started: Instant,
+    ) {
+        let sink = Arc::new(RightAltRuntimeSink {
+            app,
+            runtime,
+            started,
+            hold_role: Mutex::new(None),
+        });
+        let status =
+            hotkeys::windows::spawn_right_alt_listener(sink).map_err(|err| err.to_string());
+        if let Err(err) = &status {
+            eprintln!("Kaydence {err}");
+        }
+        *self
+            .native_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_right_option_listener(
+        &self,
+        app: tauri::AppHandle,
+        runtime: Arc<Mutex<HotkeyRuntime>>,
+        started: Instant,
+    ) {
+        let sink = Arc::new(RightAltRuntimeSink {
+            app,
+            runtime,
+            started,
+            hold_role: Mutex::new(None),
+        });
+        let status = match hotkeys::macos::spawn_right_option_listener(sink) {
+            Ok(handle) => {
+                *self
+                    .macos_tap_handle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("{} {err}", settings::APP_NAME);
+                *self
+                    .macos_tap_handle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                Err(err.to_string())
+            }
+        };
+        *self
+            .native_listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    }
+
+    fn evict_idle_asr_if_idle(&self, now: Instant) -> usize {
+        let Some(runtime) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return 0;
+        };
+        let Ok(mut guard) = runtime.try_lock() else {
+            return 0;
+        };
+        guard.evict_idle_asr_if_idle(now)
     }
 
     fn ensure_idle(&self) -> Result<(), HotkeyBindingUpdateError> {
@@ -875,6 +1845,48 @@ impl HotkeyRuntimeHandle {
         runtime.set_default_cleanup_dial(dial)
     }
 
+    fn apply_dictionary_pass(&self, pass: dictionary::DictionaryPass) {
+        let Some(runtime) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        if let Ok(mut guard) = runtime.lock() {
+            guard.processor.set_dictionary_pass(pass);
+        };
+    }
+
+    fn apply_ephemeral_wal(&self, enabled: bool) {
+        let Some(runtime) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        if let Ok(mut guard) = runtime.lock() {
+            guard.ephemeral_wal_enabled = enabled;
+        };
+    }
+
+    fn apply_unknown_focus_policy(&self, policy: settings::UnknownFocusPolicy) {
+        let Some(runtime) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        if let Ok(mut guard) = runtime.lock() {
+            guard.unknown_field_policy = inject::UnknownFieldPolicy::from_focus_policy(policy);
+        };
+    }
+
     fn take_first_run_proof(&self) -> HotkeyRuntimeFirstRunProof {
         let Some(runtime) = self
             .inner
@@ -897,8 +1909,6 @@ impl HotkeyRuntimeHandle {
         app: &tauri::AppHandle<R>,
         binding: &str,
     ) -> Result<String, HotkeyBindingUpdateError> {
-        use tauri_plugin_global_shortcut::GlobalShortcutExt;
-
         let binding = settings::normalize_hotkey_binding(binding)?;
         let shortcut = shortcut_from_binding(&binding)?;
         if self
@@ -914,12 +1924,11 @@ impl HotkeyRuntimeHandle {
         }
 
         self.ensure_idle()?;
-        app.global_shortcut()
-            .register(shortcut)
-            .map_err(|err| HotkeyBindingUpdateError::Register(err.to_string()))?;
+        self.register_shortcut(app, shortcut)
+            .map_err(HotkeyBindingUpdateError::Register)?;
 
         if let Some(previous) = self.active_shortcut() {
-            if let Err(err) = app.global_shortcut().unregister(previous) {
+            if let Err(err) = self.unregister_shortcut(app, previous) {
                 eprintln!("Kaydence old global hotkey unregister failed after rebind: {err}");
             }
         }
@@ -1098,6 +2107,18 @@ impl RuntimeSnapshot {
         if let Some(dial) = settings.cleanup_default_dial {
             self.apply_cleanup_dial(dial);
         }
+        if let Some(ephemeral) = settings.ephemeral_wal_enabled {
+            self.apply_ephemeral_wal(ephemeral);
+        }
+        if let Some(policy) = settings.unknown_focus_policy {
+            self.apply_unknown_focus_policy(policy);
+        }
+        if let Some(days) = settings.history_retention_days {
+            self.apply_history_retention_days(days);
+        }
+        if let Some(lexicon_enabled) = settings.personal_lexicon_enabled {
+            self.apply_personal_lexicon_enabled(lexicon_enabled);
+        }
         self.update_first_run(|first_run| {
             first_run.setup_timing = setup_timing;
             if first_dictation_completed {
@@ -1139,6 +2160,54 @@ impl RuntimeSnapshot {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             snapshot.settings.cleanup.default_dial = dial;
+        }
+        self.snapshot()
+    }
+
+    fn apply_ephemeral_wal(&self, enabled: bool) -> settings::AppSnapshot {
+        {
+            let mut snapshot = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snapshot.settings.privacy.ephemeral_wal_enabled = enabled;
+        }
+        self.snapshot()
+    }
+
+    fn apply_unknown_focus_policy(
+        &self,
+        policy: settings::UnknownFocusPolicy,
+    ) -> settings::AppSnapshot {
+        {
+            let mut snapshot = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snapshot.settings.injection.unknown_focus_policy = policy;
+        }
+        self.snapshot()
+    }
+
+    fn apply_history_retention_days(&self, days: u16) -> settings::AppSnapshot {
+        {
+            let mut snapshot = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snapshot.settings.privacy.history_retention_days = days;
+        }
+        self.snapshot()
+    }
+
+    #[cfg(desktop)]
+    fn apply_personal_lexicon_enabled(&self, enabled: bool) -> settings::AppSnapshot {
+        {
+            let mut snapshot = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snapshot.settings.privacy.personal_lexicon_enabled = enabled;
         }
         self.snapshot()
     }
@@ -1948,6 +3017,8 @@ struct HotkeyRuntime {
     injector: Box<dyn inject::TextInjector + Send>,
     unknown_field_policy: inject::UnknownFieldPolicy,
     prefer_clipboard: bool,
+    ephemeral_wal_enabled: bool,
+    capsule_state: Arc<CapsuleStateStore>,
     default_cleanup_dial: CleanupDial,
     active_shortcut_role: Option<HotkeyShortcutRole>,
     capture_cleanup_override: Option<CleanupDial>,
@@ -1978,6 +3049,7 @@ impl HotkeyRuntime {
     fn new(
         app_data_dir: impl Into<PathBuf>,
         settings: &settings::AppSettings,
+        capsule_state: Arc<CapsuleStateStore>,
     ) -> Result<Self, HotkeyRuntimeError> {
         let app_data_dir = app_data_dir.into();
         let recorder = audio::WalCaptureRuntime::new(app_data_dir.clone());
@@ -1987,16 +3059,31 @@ impl HotkeyRuntime {
             &models::source_tree_registry_path(),
             &app_data_dir.join("models"),
         );
+        let mut pipeline = pipeline::default_runtime_pipeline_with_asr(asr_state);
+        if settings.privacy.personal_lexicon_enabled {
+            if let Ok(pass) = lexicon::PersonalLexiconStore::new(&app_data_dir).to_dictionary_pass()
+            {
+                let hints = pass.bias_hints();
+                pipeline = pipeline
+                    .with_dictionary_hints(hints)
+                    .with_dictionary_pass(pass);
+            }
+        }
         let mut runtime = Self::with_recorder(
             recorder,
             history,
             Box::new(profiles::platform_target_resolver()),
-            Box::new(pipeline::default_runtime_pipeline_with_asr(asr_state)),
+            Box::new(pipeline),
             Box::new(inject::platform_injector()),
         );
         runtime.coordinator =
             hotkey_coordinator_from_settings(settings.hotkey.mode, settings.capture);
         runtime.default_cleanup_dial = settings.cleanup.default_dial;
+        runtime.unknown_field_policy =
+            inject::UnknownFieldPolicy::from_focus_policy(settings.injection.unknown_focus_policy);
+        runtime.prefer_clipboard = settings.injection.prefer_clipboard_fallback;
+        runtime.ephemeral_wal_enabled = settings.privacy.ephemeral_wal_enabled;
+        runtime.capsule_state = capsule_state;
         Ok(runtime)
     }
 
@@ -2005,17 +3092,24 @@ impl HotkeyRuntime {
         let app_data_dir = app_data_dir.into();
         let recorder = audio::WalCaptureRuntime::new_wal_only(app_data_dir.clone());
         let history = history::HistoryStore::open(&app_data_dir)?;
+        // Inert OS seams: a unit test must never read the live desktop's focus or
+        // type into whatever window the developer has focused (the Linux
+        // injector is real since ADR-0023). Tests that exercise delivery opt in
+        // with `with_target_resolver` / `with_injector` fakes.
         Ok(Self::with_recorder(
             recorder,
             history,
-            Box::new(profiles::platform_target_resolver()),
+            Box::new(profiles::SessionTargetResolver::new(
+                profiles::StaticFrontmostAppDetector::unknown(),
+                profiles::ProfileStore::default(),
+            )),
             Box::new(pipeline::default_runtime_pipeline_with_asr(
                 engine::LocalAsrAdapterState::Pending {
                     selected_model_id: None,
                     lane: engine::EngineLane::LocalCpu,
                 },
             )),
-            Box::new(inject::platform_injector()),
+            Box::new(inject::UnimplementedInjector { platform: "test" }),
         ))
     }
 
@@ -2039,6 +3133,8 @@ impl HotkeyRuntime {
             injector,
             unknown_field_policy: inject::UnknownFieldPolicy::default(),
             prefer_clipboard: false,
+            ephemeral_wal_enabled: true,
+            capsule_state: Arc::new(CapsuleStateStore::default()),
             default_cleanup_dial: CleanupDial::Light,
             active_shortcut_role: None,
             capture_cleanup_override: None,
@@ -2119,6 +3215,13 @@ impl HotkeyRuntime {
 
     fn is_idle(&self) -> bool {
         self.coordinator.state() == hotkeys::CaptureState::Idle
+    }
+
+    fn evict_idle_asr_if_idle(&mut self, now: Instant) -> usize {
+        if !self.is_idle() {
+            return 0;
+        }
+        self.processor.evict_if_idle(now)
     }
 
     #[cfg(test)]
@@ -2204,6 +3307,16 @@ impl HotkeyRuntime {
                     return Err(err.into());
                 }
                 self.active_target = Some(target.clone());
+                self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                    state: "listening".to_string(),
+                    text: None,
+                    raw_text: None,
+                    reason: None,
+                    rms: None,
+                    latency_ms: None,
+                    expires_at_ms: None,
+                    utterance_id: Some(id.0.to_string()),
+                });
                 println!(
                     "Kaydence capture started: id={:?} target_app={} profile={} sessions_dir={}",
                     id,
@@ -2213,6 +3326,7 @@ impl HotkeyRuntime {
                 );
             }
             hotkeys::Action::FinalizeCapture => {
+                let finalize_started = Instant::now();
                 let summary = self.recorder.finalize_capture(at_ms)?;
                 if summary.samples_written > 0 {
                     self.microphone_permission_ready_pending = true;
@@ -2222,10 +3336,75 @@ impl HotkeyRuntime {
                     let cleanup_dial = self.effective_cleanup_dial(target);
                     self.processor.set_cleanup_dial(cleanup_dial);
                 }
+
+                self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                    state: "processing".to_string(),
+                    text: None,
+                    raw_text: None,
+                    reason: None,
+                    rms: None,
+                    latency_ms: None,
+                    expires_at_ms: None,
+                    utterance_id: Some(summary.id.0.to_string()),
+                });
+
                 let events = self.processor.process_capture(&summary)?;
                 let committed = pipeline::committed_text(&events);
+                let raw_text_combined = raw_text_from_events(&events);
+                let latency_ms = elapsed_ms(finalize_started);
+
+                // Pre-persist Secure-Field Gate (D9): check focused field security
+                // BEFORE persisting transcript events to SQLite! If a password or
+                // Secure Event Input field is active, immediately zeroize & unlink
+                // the WAL file, remove the empty `Started` row from SQLite, and
+                // place the utterance in the 15-second transient in-memory buffer.
+                let focused_kind = self.injector.focused_field();
+                let secure_decision =
+                    inject::decide_secure(focused_kind, self.unknown_field_policy);
+                let is_secure_refusal = matches!(
+                    secure_decision,
+                    inject::PolicyDecision::Refuse(events::HoldReason::SecureField)
+                );
+
+                if is_secure_refusal {
+                    let _ = audio::wal::zeroize_and_remove_wal(&summary.wal_path);
+                    let _ = self.history.delete_session(summary.id);
+                    if let Some(committed) = committed {
+                        let now_ms = current_unix_ms();
+                        let expires_at_ms = now_ms.saturating_add(SECURE_REFUSAL_TTL_MS);
+                        self.capsule_state
+                            .record_transient_refusal(HeldUtteranceDto {
+                                id: committed.id.0.to_string(),
+                                text: committed.text,
+                                raw_text: raw_text_combined,
+                                reason: "secure_field".to_string(),
+                                status: "refused".to_string(),
+                                created_at_ms: now_ms,
+                                expires_at_ms: Some(expires_at_ms),
+                                transient_only: true,
+                                target_app: bound_target.as_ref().map(|t| t.app.name.clone()),
+                            });
+                    } else {
+                        self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                            state: "refused".to_string(),
+                            text: None,
+                            raw_text: None,
+                            reason: Some("secure_field".to_string()),
+                            rms: None,
+                            latency_ms: Some(latency_ms),
+                            expires_at_ms: Some(
+                                current_unix_ms().saturating_add(SECURE_REFUSAL_TTL_MS),
+                            ),
+                            utterance_id: Some(summary.id.0.to_string()),
+                        });
+                    }
+                    self.active_shortcut_role = None;
+                    self.capture_cleanup_override = None;
+                    return Ok(None);
+                }
+
                 self.history.record_events(&events)?;
-                let injection_event = committed.map(|committed| match &bound_target {
+                let injection_event = committed.as_ref().map(|committed| match &bound_target {
                     Some(bound) => {
                         let current = self.target_resolver.resolve_session_target();
                         match inject::verify_focus_binding(
@@ -2256,8 +3435,52 @@ impl HotkeyRuntime {
                     self.history.record_event(&event)?;
                     if completed_dictation {
                         self.first_dictation_completion_pending = true;
+                        if self.ephemeral_wal_enabled {
+                            let _ = audio::wal::zeroize_and_remove_wal(&summary.wal_path);
+                            let _ = self.history.clear_session_audio_path(summary.id);
+                        }
+                        self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                            state: "delivered".to_string(),
+                            text: committed.as_ref().map(|c| c.text.clone()),
+                            raw_text: (!raw_text_combined.is_empty()).then_some(raw_text_combined),
+                            reason: None,
+                            rms: None,
+                            latency_ms: Some(latency_ms),
+                            expires_at_ms: None,
+                            utterance_id: Some(summary.id.0.to_string()),
+                        });
+                    } else if let events::SessionEvent::Held { reason, .. } = &event {
+                        let reason_str = match reason {
+                            events::HoldReason::SecureField => "secure_field",
+                            events::HoldReason::NoTarget => "no_focus",
+                            events::HoldReason::FocusChanged => "focus_changed",
+                        };
+                        self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                            state: "held".to_string(),
+                            text: committed.as_ref().map(|c| c.text.clone()),
+                            raw_text: (!raw_text_combined.is_empty()).then_some(raw_text_combined),
+                            reason: Some(reason_str.to_string()),
+                            rms: None,
+                            latency_ms: Some(latency_ms),
+                            expires_at_ms: None,
+                            utterance_id: Some(summary.id.0.to_string()),
+                        });
+                    } else if let events::SessionEvent::Failed { error, .. } = &event {
+                        self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                            state: "error".to_string(),
+                            text: committed.as_ref().map(|c| c.text.clone()),
+                            raw_text: (!raw_text_combined.is_empty()).then_some(raw_text_combined),
+                            reason: Some(diagnostics::scrub_sensitive_text(error)),
+                            rms: None,
+                            latency_ms: Some(latency_ms),
+                            expires_at_ms: None,
+                            utterance_id: Some(summary.id.0.to_string()),
+                        });
                     }
                     println!("Kaydence injection outcome: event={event:?}");
+                } else {
+                    self.capsule_state
+                        .set_snapshot(CapsuleStateSnapshot::default());
                 }
                 println!(
                     "Kaydence capture processed: id={:?} events={} samples={} started_ms={} finalized_ms={}",
@@ -2276,6 +3499,8 @@ impl HotkeyRuntime {
                 self.active_shortcut_role = None;
                 self.capture_cleanup_override = None;
                 self.history.delete_session(discarded.id)?;
+                self.capsule_state
+                    .set_snapshot(CapsuleStateSnapshot::default());
                 println!(
                     "Kaydence capture discarded: id={:?} path={} started_ms={} discarded_ms={} removed={}",
                     discarded.id,
@@ -2289,10 +3514,29 @@ impl HotkeyRuntime {
 
         if !was_finalizing {
             if let hotkeys::CaptureState::Finalizing { ends_ms, .. } = self.coordinator.state() {
+                self.capsule_state.set_control_status_label("finalizing");
                 return Ok(Some(ends_ms));
             }
         }
         Ok(None)
+    }
+
+    /// Step 2 of `dispatch_hotkey_signal`, under the runtime lock: apply one
+    /// hotkey edge from any source (plugin, Windows Right-Alt listener, Wayland
+    /// control socket) and collect what the caller must do after releasing the
+    /// lock: the tail-tick wake time and the first-run proof.
+    fn apply_hotkey_signal(
+        &mut self,
+        role: HotkeyShortcutRole,
+        signal: hotkeys::Signal,
+    ) -> (Option<u64>, HotkeyRuntimeFirstRunProof) {
+        match self.handle_shortcut_signal(role, signal) {
+            Ok(tail_wake_ms) => (tail_wake_ms, self.take_first_run_proof()),
+            Err(err) => {
+                eprintln!("Kaydence hotkey runtime failed: {err}");
+                (None, HotkeyRuntimeFirstRunProof::default())
+            }
+        }
     }
 
     fn should_accept_shortcut_signal(
@@ -2564,8 +3808,18 @@ fn signal_at_ms(signal: hotkeys::Signal) -> u64 {
     match signal {
         hotkeys::Signal::Press { at_ms }
         | hotkeys::Signal::Release { at_ms }
-        | hotkeys::Signal::Tick { at_ms } => at_ms,
+        | hotkeys::Signal::Tick { at_ms }
+        | hotkeys::Signal::Chord { at_ms } => at_ms,
     }
+}
+
+/// Bindings the global-shortcut plugin cannot serve on this platform, owned by
+/// a native listener instead: bare and Shift+Right-Alt on Windows (`WM_INPUT`,
+/// ADR-0022) and macOS (`CGEventTap`, ADR-0025).
+#[cfg(desktop)]
+fn served_by_native_listener(shortcut: &tauri_plugin_global_shortcut::Shortcut) -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
+        && shortcut.key == tauri_plugin_global_shortcut::Code::AltRight
 }
 
 #[cfg(desktop)]
@@ -2672,32 +3926,196 @@ fn apply_hotkey_first_run_proof<R: tauri::Runtime>(
 }
 
 #[cfg(desktop)]
-fn schedule_tail_tick(runtime: &Arc<Mutex<HotkeyRuntime>>, started: Instant, ends_ms: u64) {
+fn raw_text_from_events(events: &[events::SessionEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            events::SessionEvent::RawFinal { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string()
+}
+
+#[cfg(desktop)]
+fn schedule_tail_tick<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    runtime: &Arc<Mutex<HotkeyRuntime>>,
+    started: Instant,
+    ends_ms: u64,
+) {
     let runtime = Arc::clone(runtime);
     std::thread::spawn(move || {
+        use tauri::Manager;
+
         let sleep_ms = ends_ms.saturating_sub(elapsed_ms(started));
         if sleep_ms > 0 {
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
+        {
+            let capsule = app.state::<Arc<CapsuleStateStore>>();
+            let processing = capsule.set_snapshot(CapsuleStateSnapshot {
+                state: "processing".to_string(),
+                ..capsule.snapshot(current_unix_ms())
+            });
+            emit_capsule_state(&app, &processing);
+        }
         let at_ms = elapsed_ms(started);
-        match runtime.lock() {
+        let proof = match runtime.lock() {
             Ok(mut runtime) => {
                 if let Err(err) = runtime.handle_signal(hotkeys::Signal::Tick { at_ms }) {
                     eprintln!("Kaydence hotkey tail tick failed: {err}");
                 }
+                runtime.take_first_run_proof()
             }
             Err(_) => {
                 eprintln!("Kaydence hotkey runtime lock poisoned during tail tick");
+                HotkeyRuntimeFirstRunProof::default()
             }
-        }
+        };
+        apply_hotkey_first_run_proof(&app, proof);
+        let snap = app
+            .state::<Arc<CapsuleStateStore>>()
+            .snapshot(current_unix_ms());
+        emit_capsule_state(&app, &snap);
     });
+}
+
+/// The one hotkey dispatch path (ADR-0022 + ADR-0023). Every edge source runs
+/// the same four steps in order:
+///
+/// 1. `mark_input_permission_ready`;
+/// 2. runtime lock, then [`HotkeyRuntime::apply_hotkey_signal`] (under the lock);
+/// 3. first-run proof;
+/// 4. tail tick, whenever one is returned.
+///
+/// The global-shortcut plugin and the Windows Right-Alt listener call this
+/// directly. The compositor control socket and its capture-limit timer keep
+/// their own lock scope (they need the capture state before and after), and run
+/// steps 1 and 3–4 through [`finish_hotkey_signal`]. A poisoned lock is logged,
+/// never a panic.
+#[cfg(desktop)]
+fn dispatch_hotkey_signal<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    runtime: &Arc<Mutex<HotkeyRuntime>>,
+    started: Instant,
+    role: HotkeyShortcutRole,
+    signal: hotkeys::Signal,
+) {
+    use tauri::Manager;
+
+    app.state::<RuntimeSnapshot>().mark_input_permission_ready();
+    let outcome = match runtime.lock() {
+        Ok(mut runtime) => runtime.apply_hotkey_signal(role, signal),
+        Err(_) => {
+            eprintln!("Kaydence hotkey runtime lock poisoned");
+            (None, HotkeyRuntimeFirstRunProof::default())
+        }
+    };
+    finish_hotkey_signal(app, runtime, started, outcome);
+}
+
+/// Steps 3–4 of [`dispatch_hotkey_signal`], shared by every hotkey source.
+#[cfg(desktop)]
+fn finish_hotkey_signal<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    runtime: &Arc<Mutex<HotkeyRuntime>>,
+    started: Instant,
+    (tail_wake_ms, proof): (Option<u64>, HotkeyRuntimeFirstRunProof),
+) {
+    use tauri::Manager;
+
+    apply_hotkey_first_run_proof(app, proof);
+    let snap = app
+        .state::<Arc<CapsuleStateStore>>()
+        .snapshot(current_unix_ms());
+    emit_capsule_state(app, &snap);
+    if let Some(ends_ms) = tail_wake_ms {
+        schedule_tail_tick(app.clone(), runtime, started, ends_ms);
+    }
+}
+
+/// Feeds native Right-Alt / Right-Option edges (Windows Raw Input ADR-0022;
+/// macOS CGEventTap ADR-0025) into the same runtime path as the plugin.
+/// The role is fixed at press time for the whole hold.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+struct RightAltRuntimeSink {
+    app: tauri::AppHandle,
+    runtime: Arc<Mutex<HotkeyRuntime>>,
+    started: Instant,
+    hold_role: Mutex<Option<HotkeyShortcutRole>>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl RightAltRuntimeSink {
+    fn owns_hold(&self, shift: bool) -> bool {
+        use tauri::Manager;
+
+        self.app
+            .state::<HotkeyRuntimeHandle>()
+            .right_alt_role(shift)
+            .is_some()
+    }
+
+    fn deliver_edge(&self, edge: hotkeys::raw_key::RightAltEdge, at: Instant) {
+        use hotkeys::raw_key::RightAltEdge;
+        use tauri::Manager;
+
+        let at_ms = at
+            .saturating_duration_since(self.started)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let mut hold_role = self
+            .hold_role
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (role, signal) = match edge {
+            RightAltEdge::Down { shift } => {
+                *hold_role = self
+                    .app
+                    .state::<HotkeyRuntimeHandle>()
+                    .right_alt_role(shift);
+                (*hold_role, hotkeys::Signal::Press { at_ms })
+            }
+            RightAltEdge::Chord => (*hold_role, hotkeys::Signal::Chord { at_ms }),
+            RightAltEdge::Up => (hold_role.take(), hotkeys::Signal::Release { at_ms }),
+        };
+        drop(hold_role);
+        if let Some(role) = role {
+            dispatch_hotkey_signal(&self.app, &self.runtime, self.started, role, signal);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl hotkeys::windows::RightAltSink for RightAltRuntimeSink {
+    fn owns(&self, shift: bool) -> bool {
+        self.owns_hold(shift)
+    }
+
+    fn deliver(&self, edge: hotkeys::raw_key::RightAltEdge, at: Instant) {
+        self.deliver_edge(edge, at);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl hotkeys::macos::RightOptionSink for RightAltRuntimeSink {
+    fn owns(&self, shift: bool) -> bool {
+        self.owns_hold(shift)
+    }
+
+    fn deliver(&self, edge: hotkeys::raw_key::RightAltEdge, at: Instant) {
+        self.deliver_edge(edge, at);
+    }
 }
 
 #[cfg(desktop)]
 fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use hotkeys::Signal;
     use tauri::Manager;
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+    use tauri_plugin_global_shortcut::ShortcutState;
 
     let app_data_dir = app.path().app_data_dir()?;
     let settings = app.state::<RuntimeSnapshot>().snapshot().settings;
@@ -2717,7 +4135,8 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
             None
         }
     };
-    let mut runtime = HotkeyRuntime::new(app_data_dir, &settings)?;
+    let capsule = Arc::clone(&*app.state::<Arc<CapsuleStateStore>>());
+    let mut runtime = HotkeyRuntime::new(app_data_dir, &settings, capsule)?;
     let warmup_started = Instant::now();
     match runtime.warm_up_asr() {
         Ok(Some(lane)) => {
@@ -2746,45 +4165,81 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
                 let Some(shortcut_role) = shortcut_role else {
                     return;
                 };
-                app.state::<RuntimeSnapshot>().mark_input_permission_ready();
-
                 let at_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 let signal = match event.state() {
                     ShortcutState::Pressed => Signal::Press { at_ms },
                     ShortcutState::Released => Signal::Release { at_ms },
                 };
-
-                let (tail_wake_ms, proof) = match handler_runtime.lock() {
-                    Ok(mut runtime) => {
-                        match runtime.handle_shortcut_signal(shortcut_role, signal) {
-                            Ok(tail_wake_ms) => (tail_wake_ms, runtime.take_first_run_proof()),
-                            Err(err) => {
-                                eprintln!("Kaydence hotkey runtime failed: {err}");
-                                (None, HotkeyRuntimeFirstRunProof::default())
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        eprintln!("Kaydence hotkey runtime lock poisoned");
-                        (None, HotkeyRuntimeFirstRunProof::default())
-                    }
-                };
-
-                apply_hotkey_first_run_proof(app, proof);
-
-                if let Some(ends_ms) = tail_wake_ms {
-                    schedule_tail_tick(&handler_runtime, started, ends_ms);
-                }
+                dispatch_hotkey_signal(app, &handler_runtime, started, shortcut_role, signal);
             })
             .build(),
     )?;
 
     let handle = app.state::<HotkeyRuntimeHandle>();
     handle.set_runtime(Arc::clone(&runtime));
-    app.global_shortcut().register(shortcut)?;
-    handle.set_primary_shortcut(shortcut);
+    // Windows Right-Alt (ADR-0022) & macOS Right-Option (ADR-0025): start the
+    // native modifier listener before registering, so `register_shortcut`
+    // reports its outcome and an ungranted/failed listener either degrades to
+    // the TCC-free Carbon fallback on macOS or surfaces honestly (invariant 3).
+    #[cfg(target_os = "windows")]
+    handle.start_right_alt_listener(app.handle().clone(), Arc::clone(&runtime), started);
+    #[cfg(target_os = "macos")]
+    handle.start_right_option_listener(app.handle().clone(), Arc::clone(&runtime), started);
+    // Wayland hotkey (ADR-0023): the compositor runs `<app> record …`, which
+    // reaches this runtime over the local control socket (a no-op off Linux).
+    // Started before the native grab so a Wayland session keeps a working path
+    // even when the X11 grab is refused.
+    install_control_socket(app.handle(), &runtime, started);
+    let compositor = hotkeys::control::compositor_hotkey_status();
+    let macos_tcc_fallback_notice: Option<String> = match handle
+        .register_shortcut(app.handle(), shortcut)
+    {
+        Ok(()) => {
+            handle.set_primary_shortcut(shortcut);
+            None
+        }
+        #[cfg(target_os = "macos")]
+        Err(err) if shortcut.key == tauri_plugin_global_shortcut::Code::AltRight => {
+            // ADR-0025: gracefully fall back to TCC-free Carbon bindings
+            // (`Control+Space`, then `F13`) so dictation works immediately even
+            // before Accessibility TCC is granted for bare Right Option.
+            let mut registered_fallback = None;
+            for candidate in [
+                hotkeys::macos::MACOS_TCC_FALLBACK_PRIMARY,
+                hotkeys::macos::MACOS_TCC_FALLBACK_SECONDARY,
+            ] {
+                if let Ok(fb_shortcut) = shortcut_from_binding(candidate) {
+                    if handle.register_shortcut(app.handle(), fb_shortcut).is_ok() {
+                        handle.set_primary_shortcut(fb_shortcut);
+                        registered_fallback = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            if let Some(fb) = registered_fallback {
+                let msg = format!("{err} (active TCC-free fallback: {fb})");
+                eprintln!("{} {msg}", settings::APP_NAME);
+                Some(msg)
+            } else {
+                return Err(err.into());
+            }
+        }
+        // On Wayland a compositor binding replaces the grab entirely.
+        Err(err) if compositor == hotkeys::control::CompositorHotkey::Bound => {
+            eprintln!("Kaydence native hotkey grab unavailable ({err}); compositor binding active");
+            None
+        }
+        Err(err) => {
+            return Err(
+                match hotkeys::control::wayland_hotkey_guidance(compositor) {
+                    Some(guidance) => format!("{err}. {guidance}").into(),
+                    None => err.into(),
+                },
+            );
+        }
+    };
     if let Some(override_shortcut) = cleanup_override_shortcut {
-        match app.global_shortcut().register(override_shortcut) {
+        match handle.register_shortcut(app.handle(), override_shortcut) {
             Ok(()) => handle.set_cleanup_override_shortcut(Some(override_shortcut)),
             Err(err) => {
                 eprintln!("Kaydence cleanup override hotkey registration failed: {err}");
@@ -2794,8 +4249,142 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
     } else {
         handle.set_cleanup_override_shortcut(None);
     }
-    app.state::<RuntimeSnapshot>().mark_hotkey_registered();
+    if let Some(notice) = macos_tcc_fallback_notice {
+        app.state::<RuntimeSnapshot>()
+            .mark_hotkey_registration_failed(notice);
+    } else {
+        match hotkeys::control::wayland_hotkey_guidance(compositor) {
+            // An X11 grab on a Wayland desktop only ever sees XWayland windows, so
+            // it is not a working global hotkey: say so instead of going silently
+            // dead (hotkeys invariant 3). The first `record` command received
+            // flips this to registered.
+            Some(guidance) => app
+                .state::<RuntimeSnapshot>()
+                .mark_hotkey_registration_failed(guidance),
+            None => app.state::<RuntimeSnapshot>().mark_hotkey_registered(),
+        }
+    }
     Ok(())
+}
+
+/// Serve the compositor control socket (Linux; a no-op elsewhere).
+#[cfg(desktop)]
+fn install_control_socket<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    runtime: &Arc<Mutex<HotkeyRuntime>>,
+    started: Instant,
+) {
+    let app = app.clone();
+    let runtime = Arc::clone(runtime);
+    match hotkeys::control::serve(move |cmd| control_command(&app, &runtime, started, cmd)) {
+        Ok(Some(path)) => println!("Kaydence control socket ready: {path}"),
+        Ok(None) => {}
+        Err(err) => eprintln!("Kaydence control socket unavailable: {err}"),
+    }
+}
+
+/// One `record <verb>` from a compositor binding → the same hotkey edge the
+/// native grab would produce, decided and applied under one runtime lock.
+#[cfg(desktop)]
+fn control_command<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    runtime: &Arc<Mutex<HotkeyRuntime>>,
+    started: Instant,
+    cmd: hotkeys::ControlCommand,
+) -> Result<&'static str, &'static str> {
+    use tauri::Manager;
+
+    // Non-blocking Status fast-path (D9): `kaydence-ctl record status` reads the
+    // atomic status mirror whenever ASR inference holds `runtime.lock()`, so
+    // status-bar polling never stalls behind multi-hundred-ms ASR passes.
+    if cmd == hotkeys::ControlCommand::Status {
+        return match runtime.try_lock() {
+            Ok(rt) => Ok(hotkeys::status_label(rt.coordinator.state())),
+            Err(_) => Ok(app.state::<Arc<CapsuleStateStore>>().control_status_label()),
+        };
+    }
+
+    let at_ms = elapsed_ms(started);
+    {
+        // Step 1. A command arrived: the compositor binding demonstrably works.
+        let snapshot = app.state::<RuntimeSnapshot>();
+        let first_run = snapshot.snapshot().settings.first_run;
+        if !first_run.hotkey_registered {
+            snapshot.mark_hotkey_registered();
+        }
+        if !first_run.input_permission_ready {
+            snapshot.mark_input_permission_ready();
+        }
+    }
+    let (outcome, label) = {
+        let Ok(mut rt) = runtime.try_lock() else {
+            // ASR finalization is currently running; report `"finalizing"`
+            // immediately rather than stalling the sequential control socket.
+            return Ok(app.state::<Arc<CapsuleStateStore>>().control_status_label());
+        };
+        let before = rt.coordinator.state();
+        let outcome = hotkeys::control_signal(rt.coordinator.mode(), before, cmd, at_ms)
+            .map(|signal| rt.apply_hotkey_signal(HotkeyShortcutRole::Primary, signal));
+        let after = rt.coordinator.state();
+        let label = hotkeys::status_label(after);
+        app.state::<Arc<CapsuleStateStore>>()
+            .set_control_status_label(label);
+        let capture_started_ms = match (before, after) {
+            (hotkeys::CaptureState::Idle, hotkeys::CaptureState::Capturing { started_ms, .. }) => {
+                Some(started_ms)
+            }
+            _ => None,
+        };
+        (outcome.map(|o| (o, capture_started_ms)), label)
+    };
+    if let Some((step_outcome, capture_started_ms)) = outcome {
+        finish_hotkey_signal(app, runtime, started, step_outcome);
+        if let Some(capture_started_ms) = capture_started_ms {
+            schedule_control_capture_limit(app.clone(), runtime, started, capture_started_ms);
+        }
+    }
+    Ok(label)
+}
+
+/// Safety stop for a socket-started capture whose release never arrived.
+/// Fires only if that exact capture is still running.
+#[cfg(desktop)]
+fn schedule_control_capture_limit<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    runtime: &Arc<Mutex<HotkeyRuntime>>,
+    started: Instant,
+    capture_started_ms: u64,
+) {
+    let runtime = Arc::clone(runtime);
+    std::thread::spawn(move || {
+        use tauri::Manager;
+
+        std::thread::sleep(Duration::from_millis(
+            hotkeys::control::CONTROL_CAPTURE_LIMIT_MS,
+        ));
+        app.state::<RuntimeSnapshot>().mark_input_permission_ready();
+        let outcome = match runtime.lock() {
+            Ok(mut rt) => match rt.coordinator.state() {
+                state @ hotkeys::CaptureState::Capturing { started_ms, .. }
+                    if started_ms == capture_started_ms =>
+                {
+                    eprintln!("Kaydence control capture reached the 5-minute safety stop");
+                    hotkeys::control_signal(
+                        rt.coordinator.mode(),
+                        state,
+                        hotkeys::ControlCommand::Stop,
+                        elapsed_ms(started),
+                    )
+                    .map(|signal| rt.apply_hotkey_signal(HotkeyShortcutRole::Primary, signal))
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        if let Some(step_outcome) = outcome {
+            finish_hotkey_signal(&app, &runtime, started, step_outcome);
+        }
+    });
 }
 
 #[cfg(desktop)]
@@ -2927,10 +4516,59 @@ fn install_tray(app: &mut tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(desktop)]
+fn spawn_background_retention_sweeper(app: tauri::AppHandle, app_data_dir: PathBuf) {
+    let run_once = |app_handle: &tauri::AppHandle, dir: &Path| {
+        use tauri::Manager;
+        let retention_days = app_handle
+            .state::<RuntimeSnapshot>()
+            .snapshot()
+            .settings
+            .privacy
+            .history_retention_days;
+        if let Ok(mut store) = history::HistoryStore::open(dir) {
+            if let Err(err) = store.sweep_retention(retention_days, dir) {
+                eprintln!("{} retention sweep failed: {err}", settings::APP_NAME);
+            }
+        }
+    };
+
+    // Immediate startup sweep so expired rows/WALs are cleaned even if the user
+    // never opens the History view (D9).
+    run_once(&app, &app_data_dir);
+
+    let _ = std::thread::Builder::new()
+        .name("kaydence-retention".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(RETENTION_SWEEP_INTERVAL_SECS));
+            run_once(&app, &app_data_dir);
+        });
+}
+
+/// Periodic non-blocking sweep evicting resident ASR scratch buffers (`WhisperState`,
+/// and `WhisperContext` for oversized `> 180 MiB` models such as `large-v3-turbo`)
+/// after their configured `IdleResidencyPolicy` TTL expires (ADR-0026).
+#[cfg(desktop)]
+fn spawn_background_asr_idle_sweeper(app: tauri::AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("kaydence-asr-idle-ttl".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            use tauri::Manager;
+            let _ = app
+                .state::<HotkeyRuntimeHandle>()
+                .evict_idle_asr_if_idle(Instant::now());
+        });
+}
+
 /// Run the Kaydence desktop app. Called by the thin `main.rs` binary.
 ///
 /// Run the Tauri shell plus the current hotkey/audio/pipeline runtime.
 pub fn run() {
+    if let Some(warning) = privacy_fs::sanitize_ort_dylib_env_for_release() {
+        eprintln!("{} security guard: {warning}", settings::APP_NAME);
+    }
+
     let builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.plugin(tauri_plugin_dialog::init());
@@ -2968,6 +4606,7 @@ pub fn run() {
     let app = builder
         .manage(RuntimeSnapshot::default())
         .manage(HotkeyRuntimeHandle::default())
+        .manage(Arc::new(CapsuleStateStore::default()))
         .invoke_handler(tauri::generate_handler![
             app_snapshot,
             select_asr_model,
@@ -2986,7 +4625,22 @@ pub fn run() {
             delete_history_session,
             export_history_session,
             play_history_audio,
-            purge_history
+            purge_history,
+            get_capsule_state,
+            list_held_utterances,
+            recover_held_utterance,
+            discard_held_utterance,
+            list_personal_lexicon,
+            upsert_personal_lexicon_entry,
+            delete_personal_lexicon_entry,
+            get_system_doctor_report,
+            export_redacted_diagnostics,
+            evaluate_conductor_proposal,
+            record_conductor_decision,
+            list_conductor_audit_log,
+            set_ephemeral_wal,
+            set_unknown_focus_policy,
+            set_history_retention_days
         ])
         .setup(|app| {
             #[cfg(desktop)]
@@ -2996,9 +4650,11 @@ pub fn run() {
                 let snapshot = app.state::<RuntimeSnapshot>();
                 match app.path().app_data_dir() {
                     Ok(app_data_dir) => {
+                        let _ = privacy_fs::ensure_private_app_data_root(&app_data_dir);
                         if let Err(err) = snapshot.refresh_models_from_app_data(&app_data_dir) {
                             eprintln!("Kaydence settings load failed: {err}");
                         }
+                        spawn_background_retention_sweeper(app.handle().clone(), app_data_dir);
                     }
                     Err(err) => snapshot.mark_model_readiness_failed(format!(
                         "App data directory unavailable: {err}"
@@ -3010,6 +4666,7 @@ pub fn run() {
                         .mark_hotkey_registration_failed(err.to_string());
                     eprintln!("Kaydence global hotkey disabled: {err}");
                 }
+                spawn_background_asr_idle_sweeper(app.handle().clone());
 
                 install_tray(app)?;
             }
@@ -4453,6 +6110,61 @@ mod tests {
     }
 
     #[test]
+    fn right_alt_role_follows_the_bound_shortcuts() {
+        let handle = HotkeyRuntimeHandle::default();
+        assert_eq!(handle.right_alt_role(false), None);
+
+        handle.set_primary_shortcut(shortcut_from_binding("RightAlt").unwrap());
+        handle.set_cleanup_override_shortcut(Some(
+            cleanup_override_shortcut_from_binding("Shift + RightAlt").unwrap(),
+        ));
+        assert_eq!(
+            handle.right_alt_role(false),
+            Some(HotkeyShortcutRole::Primary)
+        );
+        assert_eq!(
+            handle.right_alt_role(true),
+            Some(HotkeyShortcutRole::CleanupOverride)
+        );
+
+        // Rebound away from Right-Alt: a bare press is no longer ours.
+        handle.set_primary_shortcut(shortcut_from_binding("F13").unwrap());
+        assert_eq!(handle.right_alt_role(false), None);
+        assert_eq!(
+            handle.right_alt_role(true),
+            Some(HotkeyShortcutRole::CleanupOverride)
+        );
+    }
+
+    #[test]
+    fn windows_or_macos_serves_right_alt_natively() {
+        let right_alt = shortcut_from_binding("RightAlt").unwrap();
+        let shift_right_alt = cleanup_override_shortcut_from_binding("Shift + RightAlt").unwrap();
+        let native = cfg!(any(target_os = "windows", target_os = "macos"));
+        assert_eq!(served_by_native_listener(&right_alt), native);
+        assert_eq!(served_by_native_listener(&shift_right_alt), native);
+        for binding in ["F13", "F14", "Control+Space", "Shift+F13"] {
+            assert!(!served_by_native_listener(
+                &shortcut_from_binding(binding).unwrap()
+            ));
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn right_alt_registration_reports_the_listener_outcome() {
+        let handle = HotkeyRuntimeHandle::default();
+        assert!(handle.native_listener_status().is_err()); // not started yet
+        *handle.native_listener.lock().unwrap() = Some(Err("no raw input".to_string()));
+        assert_eq!(
+            handle.native_listener_status(),
+            Err("no raw input".to_string())
+        );
+        *handle.native_listener.lock().unwrap() = Some(Ok(()));
+        assert_eq!(handle.native_listener_status(), Ok(()));
+    }
+
+    #[test]
     fn selecting_unknown_asr_model_is_rejected() {
         let app_data = tmp();
         let registry_path = write_selectable_asr_registry(&app_data);
@@ -5106,6 +6818,114 @@ mod tests {
         assert!(!path.exists());
         assert!(runtime.history.get_session(id).unwrap().is_none());
         assert!(runtime.history.events_for_session(id).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn secure_field_refusal_never_persists_transcript_or_wal_to_disk() {
+        let app_data = tmp();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let seen_dials = Arc::new(Mutex::new(Vec::new()));
+        let secure_injector = TestInjector {
+            caps: inject::InjectorCaps {
+                native_text_insert: true,
+                keystroke: inject::KeystrokeChannel::None,
+                clipboard: false,
+            },
+            field: inject::FieldKind::Secure,
+            delivered: Arc::clone(&delivered),
+        };
+        let mut runtime = HotkeyRuntime::new_wal_only(&app_data)
+            .unwrap()
+            .with_target_resolver(Box::new(profiles::SessionTargetResolver::new(
+                profiles::StaticFrontmostAppDetector::new(detected_app()),
+                matching_profiles(CleanupDial::Light),
+            )))
+            .with_processor(Box::new(ScriptedProcessor::new(Arc::clone(&seen_dials))))
+            .with_injector(Box::new(secure_injector));
+
+        runtime
+            .handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .unwrap();
+        let id = runtime.recorder.active_session_id().unwrap();
+        let wal_path = app_data.join("sessions").join(format!("{}.wav", id.0));
+        assert!(wal_path.exists());
+
+        runtime
+            .handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+            .unwrap();
+        runtime
+            .handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+            .unwrap();
+
+        // 1. Nothing was typed into the password field.
+        assert!(delivered.lock().unwrap().is_empty());
+        // 2. WAL audio file was immediately zeroized & unlinked.
+        assert!(!wal_path.exists());
+        // 3. ZERO transcript or session events exist in SQLite!
+        assert!(runtime.history.get_session(id).unwrap().is_none());
+        assert!(runtime.history.events_for_session(id).unwrap().is_empty());
+        // 4. Utterance lives ONLY in the 15-second transient in-memory buffer.
+        let now_ms = current_unix_ms();
+        let snap = runtime.capsule_state.snapshot(now_ms);
+        assert_eq!(snap.state, "refused");
+        assert_eq!(snap.reason.as_deref(), Some("secure_field"));
+        assert_eq!(snap.text.as_deref(), Some("Hello captain."));
+        assert!(snap.expires_at_ms.is_some());
+
+        let transient = runtime.capsule_state.list_transient(now_ms);
+        assert_eq!(transient.len(), 1);
+        assert!(transient[0].transient_only);
+
+        // 5. Expires cleanly after 15 seconds.
+        let expired = runtime
+            .capsule_state
+            .list_transient(now_ms + SECURE_REFUSAL_TTL_MS + 1);
+        assert!(expired.is_empty());
+        assert_eq!(
+            runtime
+                .capsule_state
+                .snapshot(now_ms + SECURE_REFUSAL_TTL_MS + 1)
+                .state,
+            "idle"
+        );
+        let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn ephemeral_wal_unlinks_audio_on_injected_by_default() {
+        let app_data = tmp();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let seen_dials = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = HotkeyRuntime::new_wal_only(&app_data)
+            .unwrap()
+            .with_target_resolver(Box::new(profiles::SessionTargetResolver::new(
+                profiles::StaticFrontmostAppDetector::new(detected_app()),
+                matching_profiles(CleanupDial::Light),
+            )))
+            .with_processor(Box::new(ScriptedProcessor::new(Arc::clone(&seen_dials))))
+            .with_injector(Box::new(TestInjector::native(Arc::clone(&delivered))));
+
+        assert!(runtime.ephemeral_wal_enabled);
+        runtime
+            .handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .unwrap();
+        let id = runtime.recorder.active_session_id().unwrap();
+        let wal_path = app_data.join("sessions").join(format!("{}.wav", id.0));
+        assert!(wal_path.exists());
+
+        runtime
+            .handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+            .unwrap();
+        runtime
+            .handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+            .unwrap();
+
+        assert_eq!(*delivered.lock().unwrap(), vec!["Hello captain."]);
+        assert!(!wal_path.exists(), "ephemeral WAL unlinked on Injected");
+        let session = runtime.history.get_session(id).unwrap().unwrap();
+        assert_eq!(session.audio_path, None);
+        assert_eq!(session.injected_method, Some(InjectMethod::Native));
         let _ = std::fs::remove_dir_all(app_data);
     }
 }

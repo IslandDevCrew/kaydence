@@ -19,7 +19,6 @@ use ringbuf::{
     HeapCons, HeapProd, HeapRb,
 };
 use rubato::{Fft, FixedSync, Indexing, Resampler};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -170,7 +169,7 @@ impl MicCaptureSession {
             if let Ok(stopped) = session.stop_and_reclaim() {
                 let path = stopped.writer.path().to_path_buf();
                 drop(stopped.writer);
-                let _ = std::fs::remove_file(path);
+                let _ = wal::zeroize_and_remove_wal(&path);
             }
             return Err(CaptureRuntimeError::PlayInputStream(err));
         }
@@ -325,11 +324,7 @@ impl WalCaptureRuntime {
         let wal_path = stopped.writer.path().to_path_buf();
         let dropped_input_samples = stopped.dropped_input_samples;
         drop(stopped.writer);
-        let removed = match std::fs::remove_file(&wal_path) {
-            Ok(()) => true,
-            Err(err) if err.kind() == ErrorKind::NotFound => false,
-            Err(err) => return Err(CaptureRuntimeError::Io(err)),
-        };
+        let removed = wal::zeroize_and_remove_wal(&wal_path)?;
 
         Ok(DiscardedCapture {
             id: active.id,

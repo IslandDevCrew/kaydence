@@ -1,37 +1,14 @@
 # apps/desktop/src/ — React Frontend (Presentation Only)
 
 ## Owns
-Three surfaces: the **HUD** (tiny always-on-top overlay: recording state,
-streaming partials, dial indicator, held-text recovery), **Settings** (one
-clean screen first, advanced behind a disclosure — P0-8 forbids a settings
-maze), and **History** (sessions list, raw↔clean diff view, audio playback,
-export, purge).
+Five calm, local-first surfaces over one token contract (`styles.css`):
+1. **Live 10-State Capsule HUD (`components/CapsuleHud.tsx`)**: non-focus-stealing dictation strip subscribed to `kaydence://session-state` (`idle`, `arming`, `listening`, `processing`, `delivered`, `held` 1-click recovery, `refused` 15s RAM-only secure-field guard, `permission_needed`, `error`, `model_loading`).
+2. **Calm Home (`views/HomeView.tsx`)**: 900x600-optimized desk answering readiness, hold key, cleanup dial (`Raw | Light Span-CRF <50ms | Full`), held recovery, and latest utterances.
+3. **Personal Lexicon (`views/LexiconView.tsx`)**: renamed from Voiceprint (D4) with an explicit *Text-Only · Zero Biometric Data* contract.
+4. **System Doctor (`views/DoctorView.tsx`)**: OS permission deep links, platform hotkey backend status (`CGEventTap`, Win32 Raw Input, Hyprland `kaydence-ctl`), and zero-PII redacted diagnostics export (D10, D11).
+5. **Conductor Confirm Gate (`views/ConductorGateView.tsx`) & History/Settings (`views/HistorySettingsView.tsx`)**: 4-tier zero-voice-confirm agent gate with 500ms arming, Tier-3 0.8s physical hold, PTT decoupling, JCS canonical hash binding, hash-chained local JSONL audit log (ADR-0027), and ephemeral WAL controls (D9).
 
-## The hard rule
-No business logic. No text transformation. No network. No timers that decide
-product behavior. State arrives via the generated `SessionEvent` TS types;
-intents leave via Tauri commands. If you import an LLM client or write a
-regex over transcript text here, you are in the wrong layer — move it to Rust.
-
-## Conventions
-- TypeScript strict, no `any`; components in `components/`, route views in
-  `views/`, a single store in `state/` (Zustand or equivalent — keep it one).
-- Event types are generated from Rust (`scripts/gen-types`) — never hand-edit.
-- HUD performance: it renders during dictation; keep it allocation-light,
-  animation via CSS, target 60 fps on integrated graphics.
-- Accessibility: full keyboard nav, visible focus, respects OS reduced-motion,
-  legible at 200% scaling.
-- Text-bearing accent controls use `--accent-control`/`--accent-ink` per ADR-0018;
-  preserve raw OS accents and test both themes instead of using raw accent text/fills.
-- Authored focus colors use `--focus-ring` (ADR-0020); preserve outline geometry
-  and test actual adjacent fills, including selected inset controls and dialogs.
-- Modal surfaces use `components/Modal`: native background inertness, bounded
-  Tab/Shift-Tab navigation, Escape dismissal, and focus restoration to the opener.
-  Keep Close reachable at the 450x300 effective viewport (900x600 at 200%).
-- Visual tone: calm, quiet, utilitarian. The product's personality is
-  restraint — no gamification, no confetti, no upsell surfaces.
-
-## Definition of done
-Works against mocked event streams (Storybook-style fixtures for: streaming,
-held-focus, failure, recovery), passes typecheck/lint, verified on both OS
-webviews (rendering differs!).
+## Hard Rules
+- No business logic, no text transformation, no external network or CDN fonts.
+- Strict TypeScript (`no-explicit-any`), zero hex literals outside `styles.css` (`scripts/check-design-tokens.sh`), zero network primitives (`scripts/audit-network.sh`).
+- Full Light (`#f4f7f7` Warm Porcelain) + Dark (`#060e11` Tactile Acoustic Slate) parity, WCAG >= 4.5:1 text, >= 3.0:1 control borders, ADR-0018/0019 derived inks, ADR-0020 `--focus-ring`, and native `components/Modal` focus custody.

@@ -7,7 +7,9 @@
 # Former exceptions, removed on operator acceptance: ADR-0012 (visual identity,
 # 2026-07-08), ADR-0013 (Linux injection strategy, its dependency-set spike),
 # ADR-0015 (quantized P1 ASR default, 2026-07-13), ADR-0021 (race-free
-# close-to-tray, 2026-09-24). This script passes when every
+# close-to-tray, 2026-09-24), ADR-0022/0023/0024 (merge train, 2026-12-07), and
+# ADR-0025/0026/0027 (macOS Right-Option, engine bake-off + Span-CRF, Conductor
+# 4-tier security & Personal Lexicon, 2026-12-07). This script passes when every
 # ADR except the declared exceptions is Accepted.
 #
 # Portable to bash 3.2 (macOS default): no associative arrays, no mapfile.

@@ -7,6 +7,7 @@
 
 use crate::events::{SessionEvent, SessionId};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "asr-whisper")]
 mod whisper;
@@ -15,6 +16,86 @@ mod whisper;
 mod onnx;
 
 pub const DEFAULT_NO_SPEECH_REJECT_THRESHOLD: f32 = 0.80;
+
+/// Default idle TTL before resident decoding scratch buffers (`WhisperState`,
+/// ~88.6 MB on `base.en-q5_1`) are evicted after the last dictation (ADR-0026).
+pub const DEFAULT_IDLE_STATE_TTL: Duration = Duration::from_secs(90);
+
+/// Shorter idle TTL for oversized opt-in quality models (`large-v3-turbo`,
+/// 573.4 MB weights + 428.3 MB decoding state) so resident footprint returns
+/// well under the `<= 250 MB` charter ceiling at rest (ADR-0024, ADR-0026).
+pub const OVERSIZED_MODEL_IDLE_TTL: Duration = Duration::from_secs(30);
+
+/// Artifact-size ceiling (`180 MiB`) separating standard resident P1 default
+/// models (`base.en-q5_1` = 59.7 MB) from oversized opt-in models
+/// (`large-v3-turbo` = 573.4 MB) whose model context must also unload on idle.
+pub const DEFAULT_RESIDENT_MODEL_CAP_BYTES: u64 = 180 * 1024 * 1024;
+
+/// Configurable idle residency policy for stateful local ASR adapters (ADR-0026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleResidencyPolicy {
+    /// Evict resident per-pass scratch/KV state once idle duration reaches this
+    /// threshold. `None` keeps state permanently resident while selected.
+    pub state_idle_ttl: Option<Duration>,
+    /// Models strictly larger than this byte cap also unload their model weights
+    /// context on idle eviction so idle RAM honors the `<= 250 MB` budget.
+    pub resident_model_cap_bytes: u64,
+}
+
+impl Default for IdleResidencyPolicy {
+    fn default() -> Self {
+        Self {
+            state_idle_ttl: Some(DEFAULT_IDLE_STATE_TTL),
+            resident_model_cap_bytes: DEFAULT_RESIDENT_MODEL_CAP_BYTES,
+        }
+    }
+}
+
+impl IdleResidencyPolicy {
+    /// Select the default ADR-0026 idle policy for an artifact's verified byte size.
+    pub fn for_artifact_size(artifact_size_bytes: u64) -> Self {
+        let ttl = if artifact_size_bytes > DEFAULT_RESIDENT_MODEL_CAP_BYTES {
+            OVERSIZED_MODEL_IDLE_TTL
+        } else {
+            DEFAULT_IDLE_STATE_TTL
+        };
+        Self {
+            state_idle_ttl: Some(ttl),
+            resident_model_cap_bytes: DEFAULT_RESIDENT_MODEL_CAP_BYTES,
+        }
+    }
+
+    /// Construct an explicit policy with custom TTL and resident byte cap.
+    pub fn with_ttl(state_idle_ttl: Option<Duration>, resident_model_cap_bytes: u64) -> Self {
+        Self {
+            state_idle_ttl,
+            resident_model_cap_bytes,
+        }
+    }
+
+    /// Keep decoding state and weights permanently resident (zero eviction).
+    pub fn never_evict() -> Self {
+        Self {
+            state_idle_ttl: None,
+            resident_model_cap_bytes: u64::MAX,
+        }
+    }
+
+    /// Pure clock check: returns `true` when `last_active` exists and at least
+    /// `state_idle_ttl` has elapsed at `now`.
+    pub fn should_evict_state(&self, last_active: Option<Instant>, now: Instant) -> bool {
+        match (self.state_idle_ttl, last_active) {
+            (Some(ttl), Some(active_at)) => now.saturating_duration_since(active_at) >= ttl,
+            _ => false,
+        }
+    }
+
+    /// Pure size check: returns `true` when the model exceeds the resident cap
+    /// and must unload its weights context alongside its decoding state.
+    pub fn should_evict_context(&self, artifact_size_bytes: u64) -> bool {
+        artifact_size_bytes > self.resident_model_cap_bytes
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineLane {
@@ -125,6 +206,19 @@ pub trait AsrEngine {
     }
 
     fn transcribe(&mut self, request: &AsrRequest) -> Result<AsrTranscript, AsrError>;
+
+    /// Evict resident decoding buffers (and oversized model contexts) if the
+    /// engine has been idle past its configured [`IdleResidencyPolicy`] at `now`.
+    /// Returns `true` when resident memory was released.
+    fn evict_if_idle(&mut self, _now: Instant) -> bool {
+        false
+    }
+
+    /// Immediately release resident idle decoding state (and oversized model
+    /// weights if governed by policy), regardless of elapsed time.
+    fn evict_idle_state(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +330,25 @@ impl EngineStack {
 
         Err(AsrError::AllEnginesFailed { failures })
     }
+
+    /// Sweep all engines in the stack and evict resident state for any engine
+    /// whose idle duration at `now` exceeds its [`IdleResidencyPolicy`].
+    /// Returns the number of engines that released resident memory.
+    pub fn evict_if_idle(&mut self, now: Instant) -> usize {
+        self.engines
+            .iter_mut()
+            .map(|engine| usize::from(engine.evict_if_idle(now)))
+            .sum()
+    }
+
+    /// Immediately release idle decoding buffers across all engines in the stack.
+    /// Returns the number of engines that released resident memory.
+    pub fn evict_idle_state(&mut self) -> usize {
+        self.engines
+            .iter_mut()
+            .map(|engine| usize::from(engine.evict_idle_state()))
+            .sum()
+    }
 }
 
 pub struct PendingLocalAsrEngine {
@@ -304,6 +417,22 @@ impl LocalAsrAdapterState {
 }
 
 pub fn local_asr_stack(state: LocalAsrAdapterState) -> EngineStack {
+    let policy = match &state {
+        LocalAsrAdapterState::VerifiedArtifact { spec } => {
+            IdleResidencyPolicy::for_artifact_size(spec.artifact_size_bytes)
+        }
+        _ => IdleResidencyPolicy::default(),
+    };
+    local_asr_stack_with_idle_policy(state, policy)
+}
+
+pub fn local_asr_stack_with_idle_policy(
+    state: LocalAsrAdapterState,
+    policy: IdleResidencyPolicy,
+) -> EngineStack {
+    #[cfg(not(feature = "asr-whisper"))]
+    let _ = policy;
+
     // With the `asr-whisper` feature, a verified whisper.cpp artifact routes to
     // the real adapter (ADR-0014); every other case keeps the honest
     // pending/blocked engine. Default builds are unchanged.
@@ -313,7 +442,9 @@ pub fn local_asr_stack(state: LocalAsrAdapterState) -> EngineStack {
             if spec.runtime == "whisper.cpp" {
                 let engines = whisper_adapter_specs(spec, whisper_acceleration_compiled())
                     .into_iter()
-                    .map(whisper::WhisperCppEngine::boxed)
+                    .map(|lane_spec| {
+                        whisper::WhisperCppEngine::boxed_with_policy(lane_spec, policy)
+                    })
                     .collect();
                 return EngineStack::new(engines);
             }
@@ -795,6 +926,121 @@ mod tests {
             err.to_string(),
             "all configured ASR engines failed: local_cpu: engine unavailable: verified onnxruntime ASR artifact for selected model 'fixture-asr' is ready at /tmp/kaydence-models/fixture-asr.onnx (1024 bytes), but the runtime adapter is not implemented yet"
         );
+    }
+
+    struct MockResidentEngine {
+        lane: EngineLane,
+        artifact_size_bytes: u64,
+        policy: IdleResidencyPolicy,
+        ctx_loaded: bool,
+        state_loaded: bool,
+        last_active_at: Option<Instant>,
+        clock_anchor: Instant,
+    }
+
+    impl MockResidentEngine {
+        fn new(lane: EngineLane, artifact_size_bytes: u64, clock_anchor: Instant) -> Self {
+            Self {
+                lane,
+                artifact_size_bytes,
+                policy: IdleResidencyPolicy::for_artifact_size(artifact_size_bytes),
+                ctx_loaded: false,
+                state_loaded: false,
+                last_active_at: None,
+                clock_anchor,
+            }
+        }
+    }
+
+    impl AsrEngine for MockResidentEngine {
+        fn lane(&self) -> EngineLane {
+            self.lane
+        }
+
+        fn warm_up(&mut self) -> Result<AsrWarmup, AsrError> {
+            self.ctx_loaded = true;
+            self.state_loaded = true;
+            self.last_active_at = Some(self.clock_anchor);
+            Ok(AsrWarmup::Ready)
+        }
+
+        fn transcribe(&mut self, _request: &AsrRequest) -> Result<AsrTranscript, AsrError> {
+            self.ctx_loaded = true;
+            self.state_loaded = true;
+            self.last_active_at = Some(self.clock_anchor);
+            Ok(AsrTranscript::raw("resident pass ok"))
+        }
+
+        fn evict_if_idle(&mut self, now: Instant) -> bool {
+            if !self.policy.should_evict_state(self.last_active_at, now) {
+                return false;
+            }
+            self.evict_idle_state()
+        }
+
+        fn evict_idle_state(&mut self) -> bool {
+            let mut evicted = false;
+            if self.state_loaded {
+                self.state_loaded = false;
+                evicted = true;
+            }
+            if self.policy.should_evict_context(self.artifact_size_bytes) && self.ctx_loaded {
+                self.ctx_loaded = false;
+                evicted = true;
+            }
+            if evicted {
+                self.last_active_at = None;
+            }
+            evicted
+        }
+    }
+
+    #[test]
+    fn idle_residency_policy_retains_base_model_weights_and_evicts_state_after_90s() {
+        let base_bytes = 59_700_000; // base.en-q5_1 (~59.7 MB)
+        let policy = IdleResidencyPolicy::for_artifact_size(base_bytes);
+        let t0 = Instant::now();
+
+        assert_eq!(policy.state_idle_ttl, Some(DEFAULT_IDLE_STATE_TTL));
+        assert!(!policy.should_evict_context(base_bytes));
+        assert!(!policy.should_evict_state(None, t0 + Duration::from_secs(300)));
+        assert!(!policy.should_evict_state(Some(t0), t0 + Duration::from_secs(89)));
+        assert!(policy.should_evict_state(Some(t0), t0 + Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn idle_residency_policy_evicts_large_v3_turbo_context_and_state_after_30s() {
+        let turbo_bytes = 573_400_000; // large-v3-turbo-q5_0 (~573.4 MB)
+        let policy = IdleResidencyPolicy::for_artifact_size(turbo_bytes);
+        let t0 = Instant::now();
+
+        assert_eq!(policy.state_idle_ttl, Some(OVERSIZED_MODEL_IDLE_TTL));
+        assert!(policy.should_evict_context(turbo_bytes));
+        assert!(!policy.should_evict_state(Some(t0), t0 + Duration::from_secs(29)));
+        assert!(policy.should_evict_state(Some(t0), t0 + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn engine_stack_evicts_idle_state_and_transparently_recovers_on_next_dictation() {
+        let t0 = Instant::now();
+        let mut stack = EngineStack::new(vec![Box::new(MockResidentEngine::new(
+            EngineLane::LocalCpu,
+            573_400_000,
+            t0,
+        ))]);
+
+        assert_eq!(stack.warm_up().unwrap(), Some(EngineLane::LocalCpu));
+        // Burst within 30s TTL keeps resident buffers hot.
+        assert_eq!(stack.evict_if_idle(t0 + Duration::from_secs(15)), 0);
+        // Past 30s TTL releases resident buffers.
+        assert_eq!(stack.evict_if_idle(t0 + Duration::from_secs(31)), 1);
+        // Second sweep while already evicted is a no-op.
+        assert_eq!(stack.evict_if_idle(t0 + Duration::from_secs(60)), 0);
+
+        // Next dictation lazily reloads and succeeds cleanly.
+        let run = stack.transcribe(&request(session_id())).unwrap();
+        assert_eq!(run.transcript.final_text, "resident pass ok");
+        assert_eq!(stack.evict_idle_state(), 1);
     }
 
     #[cfg(feature = "asr-whisper")]

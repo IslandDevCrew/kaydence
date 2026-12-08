@@ -39,6 +39,24 @@ any text mutation beyond what the model outputs (cleanup/ owns that).
    `<=250 MB` ASR-resident budget on that platform. A larger quality model or
    another OS remains unpromoted until the same runner proves it; popularity or
    disk quantization alone is not footprint evidence.
+10. One engine pass per dictation (ADR-0024). The pipeline joins the VAD's
+    speech segments, silence trimmed to the gate's pre-roll, into passes of at
+    most `pipeline::MAX_PASS_SECONDS`; a pause never costs a pass of its own.
+    whisper.cpp fits its encoder window to that audio
+    (`whisper::fitted_audio_ctx`, rounded up to a multiple of 8) and never
+    encodes less than the measured floor: narrower windows garbled short passes.
+    A pass whose output looks degenerate (`whisper::degenerate_reason`: no
+    words, a looped phrase, or more words than the audio can hold) is re-run
+    once with the full window, which is the unfitted behaviour.
+11. Idle-TTL residency enforcement (ADR-0026). Retaining `WhisperState` across
+    passes avoids 14–167 ms per-utterance buffer setup during active dictation
+    bursts, but holds ~88.6 MB on `base.en-q5_1` and 428.3 MB on
+    `large-v3-turbo`. `IdleResidencyPolicy` evicts `WhisperState` after 90 s of
+    inactivity for standard models (`<= 180 MiB`, keeping `WhisperContext`
+    weights warm) and evicts both `WhisperState` and `WhisperContext` after 30 s
+    of inactivity for oversized opt-in models (`> 180 MiB`, e.g.
+    `large-v3-turbo`) so idle RSS returns well under the `<= 250 MB` ceiling.
+    Subsequent dictations transparently re-allocate via `ensure_state()`.
 
 ## Benchmarks
 `scripts/bench.sh` drives this module with the golden audio corpus; WER and

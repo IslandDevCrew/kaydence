@@ -11,6 +11,13 @@
 //! another's internals — communicate only via `SessionEvent`.
 #![allow(dead_code)]
 
+pub mod control;
+pub mod macos;
+pub mod raw_key;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+
 /// Which activation gesture the hotkey uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyMode {
@@ -68,6 +75,12 @@ pub enum Signal {
     Tick {
         at_ms: u64,
     },
+    /// The hold turned into a keyboard chord (e.g. AltGr text, Alt+Tab): stop
+    /// now in either mode. Under the min-capture floor it is discarded like an
+    /// accidental tap; past it the audio is kept (never lose a word). ADR-0022.
+    Chord {
+        at_ms: u64,
+    },
 }
 
 /// The effect the runtime should perform in response to a signal. The runtime
@@ -104,6 +117,10 @@ impl CaptureCoordinator {
 
     pub fn state(&self) -> CaptureState {
         self.state
+    }
+
+    pub fn mode(&self) -> HotkeyMode {
+        self.mode
     }
 
     /// Abort the current session after a runtime start failure. Normal stop
@@ -154,6 +171,11 @@ impl CaptureCoordinator {
             }
             // Toggle ignores releases entirely.
             (Toggle, _, Release { .. }) => Action::None,
+            // A chorded hold stops now in either mode; the min-capture floor
+            // decides discard vs keep, exactly as for a push-to-talk release.
+            (_, Capturing { started_ms, .. }, Chord { at_ms }) => {
+                self.begin_finalize(started_ms, at_ms)
+            }
             // Tail window elapsed → finalize.
             (_, Finalizing { ends_ms, .. }, Tick { at_ms }) if at_ms >= ends_ms => {
                 self.state = Idle;
@@ -179,6 +201,90 @@ impl CaptureCoordinator {
             };
             Action::None
         }
+    }
+}
+
+// ───────────────────── compositor-bound control commands ────────────────────
+//
+// On Wayland an app cannot grab a global key; the compositor owns the keyboard
+// (ADR-0023). Omarchy/Hyprland, Sway, and GNOME/KDE custom shortcuts instead
+// *run a command* on press — and Hyprland/Sway also on release. So the Linux
+// hotkey is `<app> record start|stop|toggle`, delivered over the local control
+// socket (`control.rs`) and translated here into the SAME press/release edges the
+// X11/macOS/Windows grab produces. Every timing invariant above (debounce,
+// 250 ms floor, 300 ms tail) therefore applies unchanged.
+
+/// A control command received from the compositor binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlCommand {
+    /// Key-down of a push-to-talk binding (or "start" of a toggle).
+    Start,
+    /// Key-up of a push-to-talk binding (or "stop" of a toggle).
+    Stop,
+    /// One-key toggle (GNOME/KDE custom shortcuts only fire on press).
+    Toggle,
+    /// Read-only state query (for status bars). Never changes capture state.
+    Status,
+}
+
+impl ControlCommand {
+    /// Parse the wire/CLI verb. Accepts voxtype-compatible verbs so an Omarchy
+    /// user can swap `voxtype record start` for ours in the same binding.
+    pub fn parse(verb: &str) -> Option<Self> {
+        match verb.trim() {
+            "start" => Some(Self::Start),
+            "stop" => Some(Self::Stop),
+            "toggle" => Some(Self::Toggle),
+            "status" => Some(Self::Status),
+            _ => None,
+        }
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Toggle => "toggle",
+            Self::Status => "status",
+        }
+    }
+}
+
+/// Translate a control command into the hotkey edge it stands for, given the
+/// current mode + state. `None` = nothing to do (already in the requested state,
+/// or a status query). Idempotent by construction: a duplicated `start` (e.g. a
+/// compositor auto-repeat) cannot restart or double-start a capture. Pure.
+pub fn control_signal(
+    mode: HotkeyMode,
+    state: CaptureState,
+    cmd: ControlCommand,
+    at_ms: u64,
+) -> Option<Signal> {
+    use CaptureState::*;
+    use ControlCommand::*;
+    let press = Signal::Press { at_ms };
+    // The edge that ends a capture differs by mode: push-to-talk ends on key-up,
+    // toggle mode ends on a second press (releases are ignored there).
+    let stop_edge = match mode {
+        HotkeyMode::PushToTalk => Signal::Release { at_ms },
+        HotkeyMode::Toggle => press,
+    };
+    match (cmd, state) {
+        (Status, _) => None,
+        (Start | Toggle, Idle) => Some(press),
+        (Stop | Toggle, Capturing { .. }) => Some(stop_edge),
+        // Start while capturing, stop while idle, anything while finalizing.
+        _ => None,
+    }
+}
+
+/// Stable lowercase label for the control socket's `status` reply (consumed by
+/// status bars; never includes transcript content — privacy #1). Pure.
+pub fn status_label(state: CaptureState) -> &'static str {
+    match state {
+        CaptureState::Idle => "idle",
+        CaptureState::Capturing { .. } => "recording",
+        CaptureState::Finalizing { .. } => "finalizing",
     }
 }
 
@@ -275,5 +381,153 @@ mod tests {
 
         assert_eq!(c.state(), CaptureState::Idle);
         assert_eq!(c.step(Signal::Press { at_ms: 500 }), Action::StartCapture);
+    }
+
+    // ── compositor-bound control commands (ADR-0023) ──
+
+    /// Drive a coordinator purely through control commands, the way a
+    /// compositor binding would.
+    fn drive(c: &mut CaptureCoordinator, cmd: ControlCommand, at_ms: u64) -> Action {
+        match control_signal(c.mode, c.state(), cmd, at_ms) {
+            Some(sig) => c.step(sig),
+            None => Action::None,
+        }
+    }
+
+    #[test]
+    fn control_verbs_parse_and_round_trip() {
+        for cmd in [
+            ControlCommand::Start,
+            ControlCommand::Stop,
+            ControlCommand::Toggle,
+            ControlCommand::Status,
+        ] {
+            assert_eq!(ControlCommand::parse(cmd.verb()), Some(cmd));
+        }
+        assert_eq!(
+            ControlCommand::parse(" start\n"),
+            Some(ControlCommand::Start)
+        );
+        assert_eq!(ControlCommand::parse("START"), None);
+        assert_eq!(ControlCommand::parse("rm -rf"), None);
+        assert_eq!(ControlCommand::parse(""), None);
+    }
+
+    #[test]
+    fn push_to_talk_bind_start_stop_behaves_like_a_held_key() {
+        // Hyprland `bind` → start on key-down, `bindr` → stop on key-up.
+        let mut c = ptt();
+        assert_eq!(
+            drive(&mut c, ControlCommand::Start, 0),
+            Action::StartCapture
+        );
+        assert_eq!(drive(&mut c, ControlCommand::Stop, 400), Action::None);
+        assert!(matches!(
+            c.state(),
+            CaptureState::Finalizing { ends_ms: 700, .. }
+        ));
+        assert_eq!(c.step(Signal::Tick { at_ms: 700 }), Action::FinalizeCapture);
+    }
+
+    #[test]
+    fn control_path_keeps_the_short_tap_floor() {
+        // Pitfall P1 still applies through the socket: a 100 ms tap is discarded.
+        let mut c = ptt();
+        drive(&mut c, ControlCommand::Start, 0);
+        assert_eq!(
+            drive(&mut c, ControlCommand::Stop, 100),
+            Action::DiscardCapture
+        );
+        assert_eq!(c.state(), CaptureState::Idle);
+    }
+
+    #[test]
+    fn duplicate_start_and_stray_stop_are_idempotent() {
+        let mut c = ptt();
+        assert_eq!(drive(&mut c, ControlCommand::Stop, 0), Action::None); // idle stop
+        assert_eq!(
+            drive(&mut c, ControlCommand::Start, 10),
+            Action::StartCapture
+        );
+        // compositor key-repeat re-sends start: must not restart the capture
+        assert_eq!(drive(&mut c, ControlCommand::Start, 500), Action::None);
+        assert!(matches!(
+            c.state(),
+            CaptureState::Capturing { started_ms: 10, .. }
+        ));
+    }
+
+    #[test]
+    fn toggle_command_works_in_push_to_talk_mode() {
+        // GNOME/KDE custom shortcuts fire on press only → one key toggles.
+        let mut c = ptt();
+        assert_eq!(
+            drive(&mut c, ControlCommand::Toggle, 0),
+            Action::StartCapture
+        );
+        assert_eq!(drive(&mut c, ControlCommand::Toggle, 600), Action::None);
+        assert!(matches!(c.state(), CaptureState::Finalizing { .. }));
+        // a toggle during the tail cannot overlap sessions
+        assert_eq!(drive(&mut c, ControlCommand::Toggle, 650), Action::None);
+        assert_eq!(c.step(Signal::Tick { at_ms: 900 }), Action::FinalizeCapture);
+    }
+
+    #[test]
+    fn stop_command_ends_a_toggle_mode_capture() {
+        // In toggle mode releases are ignored, so `stop` must map to a press.
+        let mut c = toggle();
+        assert_eq!(
+            drive(&mut c, ControlCommand::Start, 0),
+            Action::StartCapture
+        );
+        assert_eq!(drive(&mut c, ControlCommand::Stop, 500), Action::None);
+        assert!(matches!(c.state(), CaptureState::Finalizing { .. }));
+    }
+
+    #[test]
+    fn status_never_changes_state() {
+        let mut c = ptt();
+        assert_eq!(drive(&mut c, ControlCommand::Status, 0), Action::None);
+        assert_eq!(status_label(c.state()), "idle");
+        drive(&mut c, ControlCommand::Start, 0);
+        assert_eq!(drive(&mut c, ControlCommand::Status, 100), Action::None);
+        assert_eq!(status_label(c.state()), "recording");
+        drive(&mut c, ControlCommand::Stop, 400);
+        assert_eq!(status_label(c.state()), "finalizing");
+    }
+
+    #[test]
+    fn early_chord_is_discarded_like_a_tap_in_both_modes() {
+        for mode in [HotkeyMode::PushToTalk, HotkeyMode::Toggle] {
+            let mut c = CaptureCoordinator::new(mode, CaptureConfig::default());
+            c.step(Signal::Press { at_ms: 0 });
+            assert_eq!(c.step(Signal::Chord { at_ms: 120 }), Action::DiscardCapture);
+            assert_eq!(c.state(), CaptureState::Idle);
+        }
+    }
+
+    #[test]
+    fn late_chord_keeps_the_words_in_both_modes() {
+        for mode in [HotkeyMode::PushToTalk, HotkeyMode::Toggle] {
+            let mut c = CaptureCoordinator::new(mode, CaptureConfig::default());
+            c.step(Signal::Press { at_ms: 0 });
+            // 5 s into dictation, a bumped key must not discard the speech.
+            assert_eq!(c.step(Signal::Chord { at_ms: 5_000 }), Action::None);
+            assert!(matches!(c.state(), CaptureState::Finalizing { .. }));
+            assert_eq!(
+                c.step(Signal::Tick { at_ms: 5_300 }),
+                Action::FinalizeCapture
+            );
+        }
+    }
+
+    #[test]
+    fn chord_is_a_no_op_when_idle_or_finalizing() {
+        let mut c = ptt();
+        assert_eq!(c.step(Signal::Chord { at_ms: 0 }), Action::None);
+        c.step(Signal::Press { at_ms: 0 });
+        c.step(Signal::Release { at_ms: 400 }); // finalizing until 700
+        assert_eq!(c.step(Signal::Chord { at_ms: 450 }), Action::None);
+        assert_eq!(c.step(Signal::Tick { at_ms: 700 }), Action::FinalizeCapture);
     }
 }

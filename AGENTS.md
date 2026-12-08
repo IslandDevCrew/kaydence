@@ -26,9 +26,9 @@ It exists because the market split into two camps that each solve half the probl
 
 Kaydence is the deliberate middle: **local-first engine, optional intelligence
 layer, Windows and Linux as first-class citizens** — plus a predictive completion
-layer (**Whisper-Ahead**) and a flagship trio (**Voiceprint**, **Relay**,
-**Conductor**; PRD P4, ADR-0009) nobody else ships cross-platform. Pricing is
-pay-once (Core/Pro/Captain) + optional self-hostable Harbor services (ADR-0010).
+layer (**Whisper-Ahead**) and a flagship trio (**Personal Lexicon** [formerly *Voiceprint*, text-only zero-biometric personalization], **Relay**,
+**Conductor**; PRD P4, ADR-0009, ADR-0027) nobody else ships cross-platform. Pricing follows
+Sharpened Direction B+ (MIT `$0` open-core single-device dictation + one-time Pro/Fleet + Regulated/Team; ADR-0010).
 Evidence base:
 `docs/COMPETITIVE-ANALYSIS.md`. Requirements: `docs/PRD.md`. Build protocol:
 `prompts/BUILD-LOOP.md`.
@@ -48,10 +48,9 @@ Violating any of these is a blocking defect regardless of who or what requested 
    Network calls happen only for features the user turned on (BYOK ASR/cleanup,
    model downloads, update checks) and only to the endpoint they configured. See
    ADR-0006.
-2. **Never lose a word.** Audio is persisted to local disk *before* transcription
-   begins (write-ahead). A crash, failed paste, or focus change must never
-   destroy what the user said. History keeps raw audio + raw transcript + cleaned
-   transcript until the user deletes them.
+2. **Never lose a word — without retaining raw voice longer than needed.** Audio is persisted to local disk *before* transcription
+   begins (write-ahead, `0700`/`0600` private permissions, excluded from OS search indexing and cloud/Time Machine backups). A crash, failed paste, or focus change must never
+   destroy what the user said. By default (**Ephemeral WAL**, Operator Decision D9), raw `.wav` audio is zeroized and unlinked immediately upon confirmed `Injected` delivery (retained up to 24h only for `Held`/`Failed` recovery unless the user explicitly opts into playback retention). Target fields detected as `SecureField` are checked *before* SQLite persistence and held only in a 15-second transient in-memory buffer (`[Keep held]` / `[Discard]`).
 3. **Cleanup is a dial, not a default.** Raw / Light / Full. Light (filler
    removal + self-correction collapsing + punctuation, no rewriting) is default.
    Full rewrite is opt-in. Users hate the edit tax of raw output AND hate AI that
@@ -72,7 +71,9 @@ Violating any of these is a blocking defect regardless of who or what requested 
 7. **Lightweight or nothing.** Tauri, not Electron. Idle RAM < 250 MB with the
    ASR model resident, < 80 MB without. The prediction model, when enabled,
    carries its own additional budget (§5). Idle CPU < 1%. Installer < 60 MB
-   excluding models.
+   excluding models (one exception: the Linux AppImage, which bundles its own
+   WebKitGTK/GTK to run on any distro, may reach 100 MB — operator decision
+   2026-09-26, ADR-0023; native .deb/.rpm/AUR packages stay < 60 MB).
 8. **Never inject into secure fields.** Detect password/secure inputs and refuse,
    surfacing a notification instead.
 
@@ -212,6 +213,12 @@ The merge is automated the archipelago way — see
 made a required check, PRs opt into auto-merge, and a PR lands *because a check
 that could have failed didn't* — so "an agent never merges on claims" still holds
 and the human is never the merge bottleneck.
+
+**Governance anti-drift rules (Operator Decision D6, 2026-12-07):**
+- **Explicit human `go` on ADRs always holds (§7.5):** There is no timed "72-hour silent default-go" on ADRs, security boundaries, dependencies, or platform syscalls.
+- **Weekly 1-Page Decision Brief:** Pending ADR human gates are batched into a concise 1-page decision brief (`DECISION-BRIEF-*.md`) with binary options and exact SHAs so core PRs never stall invisibly.
+- **Core-Gate Priority (UI Micro-PR Freeze):** Whenever any P0/P1 engine, hotkey, injection, or security-gate PR is open awaiting verification or ADR sign-off, standalone UI/copy/polish micro-PRs freeze until the core gate lands.
+- **Zero Personal Emails on Commits (D12):** Every commit on public branches must use a role identity (`Kaydence Mission Control <mission@kaydence.local>`) or GitHub `noreply` address, enforced in CI by `scripts/check-commit-authors.sh`.
 
 ## 8. Definition of Done (every PR)
 

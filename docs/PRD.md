@@ -99,20 +99,18 @@ Every feature carries an ID (referenced in PRs) and an evidence tag pointing at
 - **Accessibility:** full keyboard operability of the settings UI; HUD readable
   at OS scaling 200%.
 
-## 6. Licensing, pricing, distribution (DECIDED — ADR-0008 naming, **ADR-0010 pricing**)
+## 6. Licensing, pricing, distribution (DECIDED — ADR-0008 naming, **ADR-0010 Direction B+ pricing**)
 
-Rule that generates the tiers: **features are one-time; only services with
-recurring marginal cost may subscribe — and every service is self-hostable free.**
+Rule that generates the tiers: **single-device trust-grade dictation is free MIT open core; multi-machine fleet/agent capabilities are one-time (or optional annual updates); regulated enterprise governance is per-seat; hosted services are deferred until recurring server costs exist and must always remain self-hostable free.**
 
 | Tier | Price | Contains |
 |---|---|---|
-| **Core** | **$0** · MIT | Local dictation (Raw/Light), global hotkey, history, single device |
-| **Pro** | **$79 one-time** (launch $59), per major version | Whisper-Ahead, per-app profiles, snippets, dictionary import, context reading, analytics, **Voiceprint** |
-| **Captain** | **$189 one-time** · lifetime-everything | Pro for all future majors + **Relay** + **Conductor** + priority support |
-| **Harbor** | optional **~$6/mo or $60/yr** | Hosted services only (rendezvous relay, managed inference, encrypted backup) — every one self-hostable free; **no feature ever gated here** |
+| **Core** | **$0** · MIT (`LICENSE`) | Local 3-OS dictation (`Raw` + `<50 ms` `Span-CRF` `Light`), global hotkey, native zero-clipboard insertion, secure-field refusal, ephemeral WAL + Held recovery, local SQLite history, per-app profiles, snippets, single-device **Personal Lexicon** (text-only, zero biometrics), redacted diagnostics |
+| **Pro / Fleet** | **$59 launch / $79 one-time** per major (or **$49/yr** updates) | Multi-machine E2E `Noise_XX` **Fleet Relay** (ADR-0009), multi-host **Conductor** voice-to-agent control plane + 4-Tier physical Confirm Gate + hash-chained JSONL audit log (ADR-0027), deterministic voice-to-schema macros, opt-in `Full` local rewrite |
+| **Regulated / Team** | **$199 / seat / yr** | Air-gapped zero-egress build, signed enterprise policy manifests (`UnknownFieldPolicy::Strict` + `0`-day ephemeral WAL), central tamper-evident audit export, BIPA/HIPAA/privilege technical attestation |
+| **Harbor** *(Deferred)* | Deferred post-PMF | Optional future hosted off-LAN rendezvous/backup only where recurring server cost exists; self-hostable free; **never gates desktop or tailnet capability** |
 
-- **License:** open-core. MIT Core; Pro/Captain are one-time paid tiers. License
-  verification is local/offline (no phone-home) to keep the zero-account posture.
+- **License:** open-core (`LICENSE` = MIT for `kaydence-core`). Multi-host Fleet Relay, multi-host Conductor orchestration, and Regulated admin policy live behind clean module/crate boundaries (`ARCHITECTURE.md` §10). License verification is local/offline (no phone-home) to keep the zero-account posture.
 - **Name:** "Kaydence" (`kaydence.io`) — formal trademark/domain pass remains a
   pre-launch gate (ADR-0008; prior art note: "Hearth" and "Sela" both died in
   trademark checks on a previous project — do this early).
@@ -167,39 +165,40 @@ dedicated milestone after core dictation is a daily driver.
 
 ---
 
-## 12. v3 addendum — Flagship Trio epic (2026-06-21, committed 2026-07-07)
+## 12. v3 addendum — Flagship Trio epic (2026-06-21, committed 2026-07-07; amended 2026-12-07 per D2/D4)
 
 The three features that define the v3 separation. Each requires the local-first
 architecture (a cloud incumbent must abandon its business model to copy any of
-them). Committed as epics **P4-1..P4-9** under **ADR-0009** (Relay crypto) and
-priced per **ADR-0010** (Voiceprint → Pro; Relay + Conductor → Captain). Sequenced
-Voiceprint → Relay → Conductor. Architecture: `ARCHITECTURE.md` §9.
+them). Committed as epics **P4-1..P4-9** under **ADR-0009** (Relay crypto),
+**ADR-0027** (Conductor & zero-biometric security), and priced per amended **ADR-0010**
+(single-device **Personal Lexicon** → MIT Core; multi-host **Relay** + **Conductor** → Pro/Fleet).
+Architecture: `ARCHITECTURE.md` §9–10.
 
-### Flagship 01 — Voiceprint (on-device personalization)
+### Flagship 01 — Personal Lexicon (formerly *Voiceprint*; text-only on-device personalization)
+
+> **Hard Zero-Biometric Boundary (D4, ADR-0027):** Personal Lexicon operates *strictly* on post-ASR UTF-8 text pairs `(spoken, replacement, category)`. It never extracts, stores, or transmits acoustic embeddings, vocal-tract features, mel spectrograms, or statutory "voiceprints" (BIPA `740 ILCS 14/10` / CUBI / GDPR Art. 9 safe).
 
 | ID | Requirement | Acceptance criteria | Evidence |
 |---|---|---|---|
-| P4-1 | Correction auto-learn into dictionary | Every learn is explicit-confirm, never silent; ties to P1-3 | CA §Willow style-memory (cloud) |
-| P4-2 | Local LoRA fine-tune of the prediction model | Trains on merged/edited history; idle/charging schedule; opt-in; kill switch + one-tap reset; training budget capped | CA §on-device personalization empty lane |
-| P4-3 | Acoustic biasing for proper nouns | Recognition-stage biasing from the user's terms | CA §Praise-4 |
-| P4-4 | Artifact ownership | Voiceprint is exportable, inspectable, deletable; carried E2E via Relay | Non-negotiable #1 |
-| P4-5 | **Gate: measured acceptance-rate lift** | Lift vs. pre-Voiceprint baseline, or the feature does not advertise | ladder: Personalization lift |
+| P4-1 | Correction auto-learn into Personal Lexicon | Every learn is explicit-confirm, never silent; pure UTF-8 lexical pairs only; ties to P1-3 | CA §Willow style-memory (cloud) |
+| P4-2 | Local LoRA fine-tune of the prediction model | Trains on merged/edited text history only (zero audio tensors); idle/charging schedule; opt-in; kill switch + one-tap reset | CA §on-device personalization empty lane |
+| P4-3 | Lexical prompt biasing for proper nouns | Recognition-stage text prompt hints from the user's Personal Lexicon terms | CA §Praise-4 |
+| P4-4 | Artifact ownership | Personal Lexicon is exportable, inspectable, deletable; carried E2E via Relay | Non-negotiable #1 |
+| P4-5 | **Gate: measured acceptance-rate lift** | Lift vs. pre-Lexicon baseline, or the feature does not advertise | ladder: Personalization lift |
 
 ### Flagship 02 — Relay (cross-device continuity, no cloud)
 
 | ID | Requirement | Acceptance criteria | Evidence |
 |---|---|---|---|
 | P4-6 | Pairing + trust group | mDNS discovery + SAS short-code; signed device roster; key rotation + device revocation | ADR-0009 |
-| P4-7 | E2E sync + cross-device dictation | Noise_XX transport; CRDT sync of dictionary/profiles/Voiceprint/analytics; optional self-hostable rendezvous off-network | ADR-0009 |
+| P4-7 | E2E sync + cross-device dictation | Noise_XX transport; CRDT sync of dictionary/profiles/Personal Lexicon/analytics; optional self-hostable rendezvous off-network | ADR-0009 |
 | P4-2g | **Gate: LAN latency + zero cloud** | ≤500 ms added on LAN, E2E-encrypted, zero cloud egress (audit-network) | ladder: Cross-device continuity |
 
 ### Flagship 03 — Conductor (voice control plane)
 
 | ID | Requirement | Acceptance criteria | Evidence |
 |---|---|---|---|
-| P4-8 | MCP server + agent targets | Built-in MCP server; targets (Claude Code, Cursor, terminals, custom); per-agent profiles + command grammars; spoken command palette; subsumes P2-2 | CA §Spokenly, §Willow-to-agents |
-| P4-9 | Fleet mode + confirm gate | Fleet mode via Relay; **destructive actions (delete/send/pay/deploy) never auto-execute — explicit confirm each**; confirm-gate suite 100% | Zapier 2026 voice-as-interface roundup |
+| P4-8 | MCP server + agent targets | Built-in local MCP server (`stdio` / private UDS / Named Pipe; anti-DNS-rebinding if HTTP); targets (Claude Code, Cursor, terminals, custom); subsumes P2-2 | CA §Spokenly, ADR-0027 |
+| P4-9 | Fleet mode + 4-Tier physical confirm gate | Fleet mode via Relay; **zero-voice-confirm invariant (`voiceConfirmAllowed: false`)**; 4-Tier risk gate + Hard-Forbidden Rust policy + hash-chained JSONL audit log; confirm-gate suite 100% | ADR-0027 |
 
-**Non-goal reminder:** nothing here relaxes non-negotiable #1. Voiceprint trains
-locally; Relay is E2E with a blind self-hostable relay; Conductor's confirm gate
-is absolute. A single auto-executed destructive command is a release blocker.
+**Non-goal reminder:** nothing here relaxes non-negotiable #1. Personal Lexicon is strictly lexical (zero biometrics); Relay is E2E with a blind self-hostable relay; Conductor's physical confirm gate is absolute. A single auto-executed destructive command is a release blocker.
