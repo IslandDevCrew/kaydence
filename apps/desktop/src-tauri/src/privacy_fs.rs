@@ -135,6 +135,20 @@ pub fn open_private_rw_create(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Read a private file through a distinct handle without following a symlink.
+#[cfg(desktop)]
+pub(crate) fn open_private_read(path: &Path) -> io::Result<File> {
+    reject_symlink_if_exists(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow());
+    }
+    opts.open(path)
+}
+
 /// Open `path` for append with `0600` permissions on Unix (`O_NOFOLLOW`).
 pub fn open_private_append(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {

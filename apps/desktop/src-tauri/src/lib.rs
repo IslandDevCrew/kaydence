@@ -31,6 +31,8 @@ pub mod history;
 pub mod hotkeys;
 pub mod inject;
 pub mod lexicon;
+#[cfg(desktop)]
+mod live_preview;
 pub mod models;
 pub mod pipeline;
 pub mod prediction;
@@ -109,6 +111,8 @@ pub enum TransientRecoveryAction {
 /// + lock-free control-socket status mirror.
 #[derive(Debug)]
 pub struct CapsuleStateStore {
+    #[cfg(desktop)]
+    preview: live_preview::Preview,
     snapshot: Mutex<CapsuleStateSnapshot>,
     transient_refused: Mutex<Vec<HeldUtteranceDto>>,
     /// Lock-free status byte for `kaydence-ctl record status` (`0=idle`, `1=recording`, `2=finalizing`).
@@ -118,6 +122,8 @@ pub struct CapsuleStateStore {
 impl Default for CapsuleStateStore {
     fn default() -> Self {
         Self {
+            #[cfg(desktop)]
+            preview: live_preview::Preview::default(),
             snapshot: Mutex::new(CapsuleStateSnapshot::default()),
             transient_refused: Mutex::new(Vec::new()),
             control_status: AtomicU8::new(0),
@@ -985,6 +991,60 @@ fn purge_history(
             audio_files_removed: 0,
             export_files_removed: 0,
         })
+    }
+}
+
+/// Drafts are scoped to this open cockpit, never a persisted preference.
+#[tauri::command]
+fn set_live_preview(
+    enabled: bool,
+    state: tauri::State<'_, RuntimeSnapshot>,
+    capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
+) -> bool {
+    #[cfg(desktop)]
+    {
+        let status = state.snapshot().settings.first_run.asr_runtime;
+        capsule
+            .preview
+            .set_enabled(enabled && live_preview::supported(&status))
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (enabled, state, capsule);
+        false
+    }
+}
+
+/// Use the existing cockpit so pinning never creates another transcript reader.
+#[tauri::command]
+fn pin_listening_view(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+    restore: Option<[u32; 2]>,
+) -> Result<[u32; 2], String> {
+    #[cfg(desktop)]
+    {
+        let size = window.inner_size().map_err(|e| e.to_string())?;
+        let scale = window.scale_factor().map_err(|e| e.to_string())?;
+        let prior = size.to_logical::<u32>(scale);
+        let [width, height] = if enabled {
+            [560, 160]
+        } else {
+            restore.unwrap_or([900, 600])
+        };
+        window
+            .set_always_on_top(enabled)
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = window.set_size(tauri::LogicalSize::new(width, height)) {
+            let _ = window.set_always_on_top(!enabled);
+            return Err(err.to_string());
+        }
+        Ok([prior.width, prior.height])
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, enabled, restore);
+        Err("Requires a desktop window".into())
     }
 }
 
@@ -3255,6 +3315,7 @@ impl HotkeyRuntime {
                 elapsed_ms(warmup_started)
             );
         }
+        self.capsule_state.preview.set_enabled(false);
         self.processor = processor;
         Ok(warmed_lane)
     }
@@ -3332,6 +3393,13 @@ impl HotkeyRuntime {
         );
         let at_ms = signal_at_ms(signal);
         let action = self.coordinator.step(signal);
+        if !matches!(
+            self.coordinator.state(),
+            hotkeys::CaptureState::Capturing { .. }
+        ) {
+            // Revoke before the tail, discard or any fallible finalization.
+            self.capsule_state.preview.stop();
+        }
 
         match action {
             hotkeys::Action::None => {}
@@ -3356,6 +3424,12 @@ impl HotkeyRuntime {
                     self.coordinator.reset();
                     return Err(err.into());
                 }
+                self.capsule_state.preview.arm(
+                    id,
+                    &target,
+                    self.recorder.sessions_dir(),
+                    self.injector.as_ref(),
+                );
                 self.active_target = Some(target.clone());
                 self.capsule_state.set_snapshot(CapsuleStateSnapshot {
                     state: "listening".to_string(),
@@ -4093,6 +4167,9 @@ fn finish_hotkey_signal<R: tauri::Runtime>(
         .state::<Arc<CapsuleStateStore>>()
         .snapshot(current_unix_ms());
     emit_capsule_state(app, &snap);
+    if snap.state == "listening" {
+        live_preview::launch(app, &snap);
+    }
     if let Some(ends_ms) = tail_wake_ms {
         schedule_tail_tick(app.clone(), runtime, started, ends_ms);
     }
@@ -4505,6 +4582,9 @@ fn intercept_main_window_close(
     lifecycle: &DesktopLifecycle,
     api: &tauri::CloseRequestApi,
 ) {
+    app.state::<Arc<CapsuleStateStore>>()
+        .preview
+        .set_enabled(false);
     lifecycle.mark_window_close();
     // Not yet registered with the manager: Tauri's default close destroys the
     // window, and the pending flag still keeps the tray runtime alive.
@@ -4631,6 +4711,11 @@ fn spawn_background_asr_idle_sweeper(app: tauri::AppHandle) {
 ///
 /// Run the Tauri shell plus the current hotkey/audio/pipeline runtime.
 pub fn run() {
+    // WHISPER_DEBUG logs token contents even with print_realtime off.
+    // Neither logging backend is enabled. Install before any native inference,
+    // leaving the separate developer bench binaries their backend diagnostics.
+    #[cfg(feature = "asr-whisper")]
+    whisper_rs::install_logging_hooks();
     if let Some(warning) = privacy_fs::sanitize_ort_dylib_env_for_release() {
         eprintln!("{} security guard: {warning}", settings::APP_NAME);
     }
@@ -4693,6 +4778,8 @@ pub fn run() {
             play_history_audio,
             purge_history,
             get_capsule_state,
+            set_live_preview,
+            pin_listening_view,
             list_held_utterances,
             recover_held_utterance,
             discard_held_utterance,
