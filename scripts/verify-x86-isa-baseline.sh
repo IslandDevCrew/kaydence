@@ -68,9 +68,15 @@ import os, pathlib, re, shutil, subprocess, sys
 
 target = pathlib.Path(sys.argv[1])
 allow_avx2 = sys.argv[2] == "1"
+in_gha = os.environ.get("GITHUB_ACTIONS") == "true"
+
+def emit_fail(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr)
+    if in_gha:
+        print(f"::error::{msg}", file=sys.stdout)
 
 if not target.exists():
-    print(f"FAIL: path does not exist: {target}", file=sys.stderr)
+    emit_fail(f"path does not exist: {target} (cwd={os.getcwd()})")
     sys.exit(2)
 
 FORBIDDEN_CACHE_ALWAYS = ("GGML_NATIVE:BOOL=ON",)
@@ -90,27 +96,79 @@ FORBIDDEN_FLAG_RE = re.compile(
     r"(?:^|[\s\"])(-mavx2|-mavx512\S*|-mfma|-mf16c|-mbmi2|-march=native|/arch:AVX2|/arch:AVX512)(?=$|[\s\"])"
 )
 NATIVE_FLAG_RE = re.compile(r"(?:^|[\s\"])(-march=native)(?=$|[\s\"])")
+AVX2_INSN_RE = re.compile(r"\b(vfmadd\d+\w*|vpermd|vpermps|vpsllvd|vpsrlvd|ymm\d+|zmm\d+)\b")
 
 errors = []
 checked = 0
 
-if target.is_dir():
-    caches = []
-    flag_files = []
-    for root, _dirs, files in os.walk(target):
+def scan_dir(scan_root: pathlib.Path):
+    found_caches = []
+    found_flags = []
+    found_archives = []
+    for root, _dirs, files in os.walk(scan_root):
         root_path = pathlib.Path(root)
         in_whisper = any(part.startswith("whisper-rs-sys-") for part in root_path.parts)
         for fname in files:
             fpath = root_path / fname
-            if fname == "CMakeCache.txt" and (in_whisper or root_path == target):
-                caches.append(fpath)
+            if fname == "CMakeCache.txt" and (in_whisper or root_path == scan_root):
+                found_caches.append(fpath)
             elif in_whisper and (
                 fname in ("flags.make", "build.ninja")
                 or (fname.startswith("CL.command.") and fname.endswith(".tlog"))
             ):
-                flag_files.append(fpath)
-    caches.sort()
-    flag_files.sort()
+                found_flags.append(fpath)
+            elif in_whisper and fname in ("libggml-cpu.a", "ggml-cpu.lib", "libwhisper.a"):
+                found_archives.append(fpath)
+    found_caches.sort()
+    found_flags.sort()
+    found_archives.sort()
+    return found_caches, found_flags, found_archives
+
+def check_objdump_file(bin_path: pathlib.Path) -> None:
+    objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+    if not objdump:
+        emit_fail("neither llvm-objdump nor objdump available to inspect binary ISA")
+        sys.exit(2)
+    proc = subprocess.run(
+        [objdump, "-d", str(bin_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        emit_fail(f"{objdump} failed on {bin_path}: {proc.stderr.strip()}")
+        sys.exit(2)
+    if not allow_avx2:
+        hit = AVX2_INSN_RE.search(proc.stdout)
+        if hit:
+            errors.append(
+                f"{bin_path}: found AVX/AVX2/FMA/AVX-512 instruction or vector register "
+                f"'{hit.group(1)}' in portable baseline build"
+            )
+
+if target.is_dir():
+    search_roots = [target]
+    env_target = os.environ.get("CARGO_TARGET_DIR")
+    if env_target:
+        p = pathlib.Path(env_target)
+        if p.is_dir() and p.resolve() != target.resolve():
+            search_roots.append(p)
+    nested_tauri_target = pathlib.Path("apps/desktop/src-tauri/target")
+    if nested_tauri_target.is_dir() and nested_tauri_target.resolve() not in {r.resolve() for r in search_roots}:
+        search_roots.append(nested_tauri_target)
+
+    caches = []
+    flag_files = []
+    archives = []
+    for root in search_roots:
+        c, f, a = scan_dir(root)
+        caches.extend(c)
+        flag_files.extend(f)
+        archives.extend(a)
+        if caches or flag_files or archives:
+            break
+
     for cache in caches:
         checked += 1
         text = cache.read_text(encoding="utf-8", errors="replace")
@@ -139,36 +197,41 @@ if target.is_dir():
             if m:
                 errors.append(f"{ff}: forbidden AVX2/FMA/AVX-512 compiler flag '{m.group(1)}' in portable baseline build")
 
+    if checked == 0 and archives:
+        for arc in archives:
+            checked += 1
+            check_objdump_file(arc)
+
 elif target.is_file():
     checked += 1
-    objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
-    if not objdump:
-        print("FAIL: neither llvm-objdump nor objdump available to inspect binary ISA", file=sys.stderr)
-        sys.exit(2)
-    proc = subprocess.run(
-        [objdump, "-d", str(target)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        print(f"FAIL: {objdump} failed on {target}: {proc.stderr.strip()}", file=sys.stderr)
-        sys.exit(2)
-    if not allow_avx2:
-        avx2_re = re.compile(r"\b(vfmadd\d+\w*|vpermd|vpermps|vpsllvd|vpsrlvd|ymm\d+)\b")
-        hit = avx2_re.search(proc.stdout)
-        if hit:
-            errors.append(f"{target}: found AVX/AVX2/FMA instruction or YMM register '{hit.group(1)}' in portable baseline binary")
+    check_objdump_file(target)
 
 if checked == 0:
     top_entries = sorted(p.name for p in target.iterdir())[:20] if target.is_dir() else []
-    print(f"FAIL: no whisper-rs-sys CMakeCache/flag artifacts found under {target} (entries={top_entries})", file=sys.stderr)
+    rel_dir = target / "release"
+    rel_entries = sorted(p.name for p in rel_dir.iterdir())[:20] if rel_dir.is_dir() else []
+    build_dir = rel_dir / "build"
+    whisper_dirs = sorted(p.name for p in build_dir.iterdir() if "whisper" in p.name.lower()) if build_dir.is_dir() else []
+    build_count = sum(1 for _ in build_dir.iterdir()) if build_dir.is_dir() else 0
+    bin_path = rel_dir / "kaydence"
+    has_whisper_str = False
+    if bin_path.is_file():
+        try:
+            data = bin_path.read_bytes()
+            has_whisper_str = (b"whisper_init" in data) or (b"ggml_cpu" in data)
+        except OSError:
+            pass
+    emit_fail(
+        f"no whisper-rs-sys CMakeCache/flag/archive artifacts found under {target} "
+        f"(cwd={os.getcwd()}, CARGO_TARGET_DIR={os.environ.get('CARGO_TARGET_DIR', '')}, "
+        f"entries={top_entries}, release={rel_entries}, build_count={build_count}, "
+        f"whisper_dirs={whisper_dirs}, bin_has_whisper={has_whisper_str})"
+    )
     sys.exit(2)
 
 if errors:
     for e in errors:
-        print(f"FAIL: {e}", file=sys.stderr)
+        emit_fail(e)
     sys.exit(1)
 
 mode = "x86-64-v3 (AVX2 explicitly allowed)" if allow_avx2 else "portable x86_64 baseline (zero AVX2/FMA/AVX-512)"
@@ -192,8 +255,8 @@ GGML_F16C:BOOL=ON
 GGML_BMI2:BOOL=ON
 EOF
 
-  mkdir -p "$tmp/portable/build/whisper-rs-sys-222/out/build"
-  cat > "$tmp/portable/build/whisper-rs-sys-222/out/build/CMakeCache.txt" <<'EOF'
+  mkdir -p "$tmp/portable/release/build/whisper-rs-sys-222/out/build/ggml/src/CMakeFiles/ggml-cpu.dir"
+  cat > "$tmp/portable/release/build/whisper-rs-sys-222/out/build/CMakeCache.txt" <<'EOF'
 GGML_NATIVE:BOOL=OFF
 GGML_SSE42:BOOL=ON
 GGML_AVX:BOOL=OFF
@@ -203,7 +266,10 @@ GGML_F16C:BOOL=OFF
 GGML_BMI2:BOOL=OFF
 GGML_AVX512:BOOL=OFF
 EOF
-  cat > "$tmp/portable/build/whisper-rs-sys-222/out/build/build.ninja" <<'EOF'
+  cat > "$tmp/portable/release/build/whisper-rs-sys-222/out/build/ggml/src/CMakeFiles/ggml-cpu.dir/flags.make" <<'EOF'
+C_FLAGS = -O3 -DNDEBUG -msse4.2 -fPIC
+EOF
+  cat > "$tmp/portable/release/build/whisper-rs-sys-222/out/build/build.ninja" <<'EOF'
 build CMakeFiles/ggml-cpu.dir/ggml-cpu.c.o: C_COMPILER__ggml-cpu_Release ggml-cpu.c
   FLAGS = -O3 -DNDEBUG -msse4.2 -fPIC
 EOF
@@ -214,6 +280,7 @@ EOF
   fi
   verify_target "$tmp/trap" 1 >/dev/null
   verify_target "$tmp/portable" 0 >/dev/null
+  (cd "$tmp" && verify_target "portable" 0 >/dev/null)
   echo "SELF-TEST PASS: K-21 INS_ENB=ON AVX2 trap caught; explicit --allow-avx2 and portable baseline passed."
 }
 
