@@ -279,6 +279,9 @@ impl HistoryStore {
         })
     }
 
+    /// Age both transcripts and audio by immutable Unix creation time. Started.at_ms
+    /// is relative to process launch. Using it as an epoch deletes new sessions,
+    /// including legacy rows. Edits must not reset the retention clock.
     pub fn sweep_retention(
         &mut self,
         retention_days: u16,
@@ -311,7 +314,7 @@ impl HistoryStore {
             "SELECT session_id, audio_path
                FROM sessions
               WHERE audio_path IS NOT NULL
-                AND COALESCE(started_ms, updated_ms, created_ms, 0) < ?1
+                AND created_ms < ?1
            ORDER BY session_id ASC",
         )?;
         let rows = stmt
@@ -350,7 +353,7 @@ impl HistoryStore {
     pub fn list_held_sessions(&self, limit: usize) -> Result<Vec<HistorySession>, HistoryError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id,
-                    s.started_ms,
+                    CASE WHEN s.started_ms IS NOT NULL THEN s.created_ms END AS started_ms,
                     s.target_app_id,
                     s.target_app_name,
                     s.audio_path,
@@ -450,7 +453,7 @@ impl HistoryStore {
             .conn
             .query_row(
                 "SELECT s.session_id,
-                        s.started_ms,
+                        CASE WHEN s.started_ms IS NOT NULL THEN s.created_ms END AS started_ms,
                         s.target_app_id,
                         s.target_app_name,
                         s.audio_path,
@@ -476,7 +479,7 @@ impl HistoryStore {
     pub fn list_recent(&self, limit: usize) -> Result<Vec<HistorySession>, HistoryError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id,
-                    s.started_ms,
+                    CASE WHEN s.started_ms IS NOT NULL THEN s.created_ms END AS started_ms,
                     s.target_app_id,
                     s.target_app_name,
                     s.audio_path,
@@ -547,7 +550,7 @@ impl HistoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT session_id, audio_path
                FROM sessions
-              WHERE COALESCE(started_ms, updated_ms, created_ms, 0) < ?1
+              WHERE created_ms < ?1
            ORDER BY session_id ASC",
         )?;
         let rows = stmt.query_map(params![sqlite_ms(cutoff_ms)], |row| {
@@ -728,11 +731,7 @@ fn apply_event_to_summary(
     now_ms: i64,
 ) -> Result<(), HistoryError> {
     match event {
-        SessionEvent::Started {
-            id,
-            target_app,
-            at_ms,
-        } => {
+        SessionEvent::Started { id, target_app, .. } => {
             conn.execute(
                 "UPDATE sessions
                     SET started_ms = ?2,
@@ -742,7 +741,7 @@ fn apply_event_to_summary(
                   WHERE session_id = ?1",
                 params![
                     session_id_string(*id),
-                    sqlite_ms(*at_ms),
+                    now_ms,
                     target_app.id,
                     target_app.name,
                     now_ms
@@ -1171,7 +1170,7 @@ mod tests {
         store.record_events(&events).unwrap();
 
         let session = store.get_session(id).unwrap().unwrap();
-        assert_eq!(session.started_ms, Some(10));
+        assert!(session.started_ms.is_some_and(|ms| ms > 1_000_000_000_000));
         assert_eq!(session.target_app, Some(app()));
         assert_eq!(session.audio_path.as_deref(), Some("/tmp/session.wav"));
         assert_eq!(session.raw_text.as_deref(), Some("um hello captain"));
@@ -1816,5 +1815,76 @@ mod tests {
         assert!(store.get_session(id).unwrap().is_none());
 
         let _ = fs::remove_dir_all(&app_data);
+    }
+    #[test]
+    fn fresh_held_audio_survives_sweep_with_process_relative_start() {
+        let id = sid(802);
+        let root = temp_app_data("held-clocks");
+        let dir = root.join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join(format!("{}.wav", id.0));
+        fs::write(&audio, b"fixture").unwrap();
+        let mut store = HistoryStore::open(&root).unwrap();
+        store
+            .record_events(&[
+                SessionEvent::Started {
+                    id,
+                    target_app: app(),
+                    at_ms: 5000,
+                },
+                SessionEvent::AudioPersisted {
+                    id,
+                    wal_path: audio.display().to_string(),
+                },
+                SessionEvent::RawFinal {
+                    id,
+                    text: "held".to_string(),
+                },
+                SessionEvent::Held {
+                    id,
+                    reason: HoldReason::FocusChanged,
+                },
+            ])
+            .unwrap();
+        // Simulate a legacy row with an elapsed start timestamp.
+        store
+            .conn
+            .execute("UPDATE sessions SET started_ms = 5000", [])
+            .unwrap();
+        let sweep = store.sweep_retention(30, &root).unwrap();
+        assert_eq!(sweep.sessions_deleted, 0);
+        assert!(audio.exists());
+        let created: i64 = store
+            .conn
+            .query_row("SELECT created_ms FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            store.list_held_sessions(1).unwrap()[0].started_ms,
+            Some(created as u64)
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET created_ms = ?1",
+                [created - 86_400_001],
+            )
+            .unwrap();
+        let sweep = store.sweep_retention(30, &root).unwrap();
+        assert_eq!(sweep.audio_files_removed, 1);
+        assert!(!audio.exists());
+        assert_eq!(
+            store.list_recent(1).unwrap()[0].raw_text.as_deref(),
+            Some("held")
+        );
+        store
+            .conn
+            .execute("UPDATE sessions SET created_ms = 1", [])
+            .unwrap();
+        assert_eq!(
+            store.sweep_retention(30, &root).unwrap().sessions_deleted,
+            1
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(root);
     }
 }

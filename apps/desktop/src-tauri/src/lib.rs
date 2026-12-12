@@ -755,10 +755,13 @@ fn recent_history(
             .map_err(|err| format!("App data directory unavailable: {err}"))?;
         let mut store =
             history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        store
-            .sweep_retention(retention_days, &app_data_dir)
-            .map_err(|err| err.to_string())?;
-        recover_history_audio(&mut store, &app_data_dir).map_err(|err| err.to_string())?;
+        // Defer destructive housekeeping while a writer owns a capture.
+        if let Ok(result) = app
+            .state::<HotkeyRuntimeHandle>()
+            .while_capture_idle(|| Ok(store.sweep_retention(retention_days, &app_data_dir)))
+        {
+            result.map_err(|err| err.to_string())?;
+        }
         store
             .list_recent(limit.unwrap_or(5).clamp(1, 20))
             .map_err(|err| err.to_string())
@@ -833,16 +836,18 @@ fn delete_history_session(
     {
         use tauri::Manager;
 
-        let app_data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        store
-            .delete_session_and_audio(&session_id, &app_data_dir)
-            .map_err(|err| err.to_string())?;
-        store.list_recent(4).map_err(|err| err.to_string())
+        app.state::<HotkeyRuntimeHandle>().while_capture_idle(|| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|err| format!("App data directory unavailable: {err}"))?;
+            let mut store =
+                history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
+            store
+                .delete_session_and_audio(&session_id, &app_data_dir)
+                .map_err(|err| err.to_string())?;
+            store.list_recent(4).map_err(|err| err.to_string())
+        })
     }
 
     #[cfg(not(desktop))]
@@ -867,9 +872,7 @@ fn export_history_session(
             .path()
             .app_data_dir()
             .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        recover_history_audio(&mut store, &app_data_dir).map_err(|err| err.to_string())?;
+        let store = history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
         store
             .export_session(session_id, &app_data_dir)
             .map_err(|err| err.to_string())
@@ -901,9 +904,7 @@ fn play_history_audio(
             .path()
             .app_data_dir()
             .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        recover_history_audio(&mut store, &app_data_dir).map_err(|err| err.to_string())?;
+        let store = history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
         store
             .audio_playback(session_id, &app_data_dir)
             .map_err(|err| err.to_string())
@@ -926,22 +927,25 @@ fn purge_history(
     {
         use tauri::Manager;
 
-        let app_data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        capsule
-            .transient_refused
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        let idle = capsule.set_snapshot(CapsuleStateSnapshot::default());
-        emit_capsule_state(&app, &idle);
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        store
-            .purge_all(&app_data_dir)
-            .map_err(|err| err.to_string())
+        app.state::<HotkeyRuntimeHandle>().while_capture_idle(|| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|err| format!("App data directory unavailable: {err}"))?;
+            let mut store =
+                history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
+            let outcome = store
+                .purge_all(&app_data_dir)
+                .map_err(|err| err.to_string())?;
+            capsule
+                .transient_refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            let idle = capsule.set_snapshot(CapsuleStateSnapshot::default());
+            emit_capsule_state(&app, &idle);
+            Ok(outcome)
+        })
     }
 
     #[cfg(not(desktop))]
@@ -1499,7 +1503,11 @@ fn set_history_retention_days(
             store.save(&persisted).map_err(|err| err.to_string())?;
         }
         if let Ok(mut history_store) = history::HistoryStore::open(&app_data_dir) {
-            let _ = history_store.sweep_retention(days, &app_data_dir);
+            let _ = app.state::<HotkeyRuntimeHandle>().while_capture_idle(|| {
+                history_store
+                    .sweep_retention(days, &app_data_dir)
+                    .map_err(|err| err.to_string())
+            });
         }
         Ok(state.apply_history_retention_days(days))
     }
@@ -1768,6 +1776,24 @@ impl HotkeyRuntimeHandle {
             return 0;
         };
         guard.evict_idle_asr_if_idle(now)
+    }
+
+    /// Hold the same lock as the capture transition throughout destructive work.
+    /// Never block the webview waiting for a final decode.
+    fn while_capture_idle<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let busy = "Finish dictating before changing history.";
+        let slot = self.inner.try_lock().map_err(|_| busy)?;
+        if let Some(runtime) = slot.as_ref() {
+            let active = runtime.try_lock().map_err(|_| busy)?;
+            if !active.is_idle() {
+                return Err(busy.to_owned());
+            }
+            return operation();
+        }
+        operation()
     }
 
     fn ensure_idle(&self) -> Result<(), HotkeyBindingUpdateError> {
@@ -4527,9 +4553,14 @@ fn spawn_background_retention_sweeper(app: tauri::AppHandle, app_data_dir: PathB
             .privacy
             .history_retention_days;
         if let Ok(mut store) = history::HistoryStore::open(dir) {
-            if let Err(err) = store.sweep_retention(retention_days, dir) {
-                eprintln!("{} retention sweep failed: {err}", settings::APP_NAME);
-            }
+            let _ = app_handle
+                .state::<HotkeyRuntimeHandle>()
+                .while_capture_idle(|| {
+                    if let Err(err) = store.sweep_retention(retention_days, dir) {
+                        eprintln!("{} retention sweep failed: {err}", settings::APP_NAME);
+                    }
+                    Ok(())
+                });
         }
     };
 
@@ -4653,6 +4684,13 @@ pub fn run() {
                         let _ = privacy_fs::ensure_private_app_data_root(&app_data_dir);
                         if let Err(err) = snapshot.refresh_models_from_app_data(&app_data_dir) {
                             eprintln!("Kaydence settings load failed: {err}");
+                        }
+                        // Only repair orphaned recordings before the first hotkey can open a WAV.
+                        // A read or export during dictation must never finalize the writer's file.
+                        if let Ok(mut store) = history::HistoryStore::open(&app_data_dir) {
+                            if let Err(err) = recover_history_audio(&mut store, &app_data_dir) {
+                                eprintln!("{} audio recovery failed: {err}", settings::APP_NAME);
+                            }
                         }
                         spawn_background_retention_sweeper(app.handle().clone(), app_data_dir);
                     }
@@ -6304,6 +6342,35 @@ mod tests {
             complete_asr_runtime_update(&state, Err(AsrRuntimeUpdateError::RuntimePoisoned))
                 .unwrap_err();
         assert_eq!(lock_error, "ASR runtime lock poisoned");
+    }
+
+    #[test]
+    fn destructive_history_actions_require_exclusive_idle_capture() {
+        let app_data = tmp();
+        let runtime = Arc::new(Mutex::new(HotkeyRuntime::new_wal_only(&app_data).unwrap()));
+        let handle = HotkeyRuntimeHandle::default();
+        handle.set_runtime(runtime.clone());
+        handle
+            .while_capture_idle(|| {
+                assert!(runtime.try_lock().is_err());
+                Ok(())
+            })
+            .unwrap();
+        let mut guard = runtime.lock().unwrap();
+        assert!(handle.while_capture_idle::<()>(|| panic!("busy")).is_err());
+        guard
+            .handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .unwrap();
+        drop(guard);
+        assert!(handle
+            .while_capture_idle::<()>(|| panic!("recording"))
+            .is_err());
+        runtime
+            .lock()
+            .unwrap()
+            .handle_signal(hotkeys::Signal::Release { at_ms: 200 })
+            .unwrap();
+        assert!(handle.while_capture_idle(|| Ok(())).is_ok());
     }
 
     #[test]
