@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { ListeningPanel, savedView, type ListeningView } from "./components/Listening";
+import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { CapsuleHud } from "./components/CapsuleHud";
 import { NavRail } from "./components/NavRail";
 import { ConductorGateView } from "./views/ConductorGateView";
@@ -19,7 +20,6 @@ import {
   fetchPersonalLexicon,
   fetchRecentHistory,
   fetchSystemDoctorReport,
-  isTauriRuntime,
   loadHistoryAudio,
   openOsPermissionSettings,
   pickAndInstallModelArtifact,
@@ -35,7 +35,8 @@ import {
   updateHotkeyMode,
   upsertPersonalLexicon,
   type AppSnapshot,
-  type CapsuleStateKind,
+  setLivePreview,
+  pinListeningView,
   type CapsuleStateSnapshot,
   type CleanupDial,
   type ConductorAuditEntry,
@@ -52,7 +53,6 @@ import {
 } from "./types/ipc";
 
 function formatHotkeyForOs(binding: string, osSkin: OsSkin): string {
-  if (osSkin === "linux" && binding === "RightAlt") return "F10";
   if (binding === "RightAlt") return osSkin === "mac" ? "Right ⌥" : "Right Alt";
   return binding;
 }
@@ -82,6 +82,50 @@ export function App(): JSX.Element {
   const [historyNote, setHistoryNote] = useState<string | null>(null);
   const [cleanupPending, setCleanupPending] = useState(false);
 
+  const [view, setView] = useState<ListeningView>(savedView);
+  const [enabled, setEnabled] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [restore, setRestore] = useState<[number, number] | null>(null);
+  const [notice, setNotice] = useState("");
+  const lastEvent = useRef(0);
+
+  async function enable(next: boolean): Promise<boolean> {
+    setSwitching(true);
+    setNotice("");
+    try {
+      const result = await setLivePreview(next);
+      setEnabled(result);
+      if (next && !result) setNotice("Live drafts need the verified base.en Q5_1 model in History & Settings.");
+      return result === next;
+    } catch {
+      setNotice("Draft setting unavailable. Check the local model and try again.");
+      return false;
+    } finally {
+      setSwitching(false);
+    }
+  }
+
+  async function changeView(next: ListeningView): Promise<void> {
+    if (next === "compact" && enabled && !(await enable(false))) return;
+    setView(next);
+    try { localStorage.setItem("kd-listening-view", next); } catch { /* session only */ }
+  }
+
+  async function pin(): Promise<void> {
+    try {
+      const size = await pinListeningView(!restore, restore);
+      setRestore(restore ? null : size);
+    } catch { setNotice("This desktop could not change the window layout."); }
+  }
+
+  useEffect(() => {
+    if (capsule.state !== "refused" || !capsule.expiresAtMs) return;
+    const id = window.setTimeout(() => {
+      setCapsule(c => c === capsule ? { state: "idle" } : c);
+    }, Math.max(0, capsule.expiresAtMs - Date.now()));
+    return () => clearTimeout(id);
+  }, [capsule]);
+
   // Sync data-theme on <html>
   useEffect(() => {
     const root = document.documentElement;
@@ -98,6 +142,7 @@ export function App(): JSX.Element {
   }, [themePref]);
 
   const refreshAll = useCallback(async (skin: OsSkin) => {
+    const sequence = lastEvent.current;
     const [snap, cap, held, lex, doc, hist, audit] = await Promise.all([
       fetchAppSnapshot(),
       fetchCapsuleState(),
@@ -108,7 +153,7 @@ export function App(): JSX.Element {
       fetchConductorAuditLog(),
     ]);
     setSnapshot(snap);
-    setCapsule(cap);
+    if (sequence === lastEvent.current) setCapsule(cap);
     setHeldUtterances(held);
     setLexicon(lex);
     setDoctor(doc);
@@ -117,20 +162,24 @@ export function App(): JSX.Element {
   }, []);
 
   useEffect(() => {
-    void refreshAll(osSkin);
+    void refreshAll(osSkin).catch(() => setNotice("Could not load local desktop data."));
   }, [osSkin, refreshAll]);
 
   // Subscribe to live Tauri session-state stream + auto-poll doctor on window focus
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void subscribeSessionState((next) => {
+      if (disposed) return;
+      lastEvent.current++;
       setCapsule(next);
-      if (next.state === "delivered" || next.state === "held" || next.state === "refused") {
+      if (next.state === "delivered" || next.state === "held" || next.state === "refused" || next.state === "error") {
         void fetchHeldUtterances().then(setHeldUtterances);
         void fetchRecentHistory(8).then(setHistorySessions);
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
 
     const onWindowFocus = () => {
@@ -138,6 +187,7 @@ export function App(): JSX.Element {
     };
     window.addEventListener("focus", onWindowFocus);
     return () => {
+      disposed = true;
       unlisten?.();
       window.removeEventListener("focus", onWindowFocus);
     };
@@ -161,56 +211,13 @@ export function App(): JSX.Element {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  function handleSimulateCapsule(kind: CapsuleStateKind): void {
-    if (kind === "refused") {
-      setCapsule({
-        state: "refused",
-        reason: "secure_field",
-        expiresAtMs: Date.now() + 15_000,
-        utteranceId: "refused_transient",
-      });
-      return;
-    }
-    if (kind === "held") {
-      const sample = heldUtterances[0] ?? {
-        id: "held_sim_01",
-        text: "Run cargo test across the workspace before tagging the release candidate.",
-        reason: "focus_changed",
-        targetApp: "Cursor",
-      };
-      if (heldUtterances.length === 0) {
-        setHeldUtterances([sample]);
-      }
-      setCapsule({
-        state: "held",
-        text: sample.text,
-        reason: sample.reason,
-        utteranceId: sample.id,
-      });
-      return;
-    }
-    if (kind === "delivered") {
-      setCapsule({
-        state: "delivered",
-        text: "Ship the verified three-OS release train, and keep held recovery one click away.",
-        latencyMs: osSkin === "mac" ? 46 : osSkin === "windows" ? 622 : 742,
-      });
-      return;
-    }
-    setCapsule({ state: kind, rms: 0.68 });
-  }
-
   async function handleRecoverHeld(id: string, copyOnly: boolean): Promise<void> {
-    const recovered = await recoverHeldUtterance(id, copyOnly);
-    const updatedHeld = await fetchHeldUtterances();
-    setHeldUtterances(updatedHeld);
-    if (!copyOnly) {
-      setCapsule({
-        state: "delivered",
-        text: recovered || "Recovered held dictation into focused target.",
-        latencyMs: 36,
-      });
-    }
+    try {
+      await recoverHeldUtterance(id, copyOnly);
+      setHeldUtterances(await fetchHeldUtterances());
+      setNotice(copyOnly ? "Copied to the clipboard." : "");
+      if (!copyOnly) setCapsule(await fetchCapsuleState());
+    } catch { setNotice("Recovery unavailable. Review held text or choose Copy."); }
   }
 
   async function handleDiscardHeld(id: string): Promise<void> {
@@ -221,32 +228,7 @@ export function App(): JSX.Element {
   }
 
   async function handleKeepRefused(): Promise<void> {
-    if (isTauriRuntime() && capsule.utteranceId) {
-      const keptText = await recoverHeldUtterance(capsule.utteranceId, false);
-      const updatedHeld = await fetchHeldUtterances();
-      setHeldUtterances(updatedHeld);
-      setCapsule({
-        state: "held",
-        text: keptText || capsule.text,
-        reason: capsule.reason ?? "secure_field_kept",
-        utteranceId: capsule.utteranceId,
-      });
-      return;
-    }
-    const kept: HeldUtteranceDto = {
-      id: capsule.utteranceId ?? `held_kept_${Date.now()}`,
-      text:
-        capsule.text ?? "Held explicitly by operator after secure-field warning.",
-      reason: capsule.reason ?? "secure_field_kept",
-      targetApp: "Protected input",
-    };
-    setHeldUtterances((prev) => [kept, ...prev.filter((item) => item.id !== kept.id)]);
-    setCapsule({
-      state: "held",
-      text: kept.text,
-      reason: kept.reason,
-      utteranceId: kept.id,
-    });
+    if (capsule.utteranceId) await handleRecoverHeld(capsule.utteranceId, false);
   }
 
   async function handleDiscardRefused(): Promise<void> {
@@ -283,7 +265,7 @@ export function App(): JSX.Element {
       <main className="kd-shell" data-os={osSkin}>
         <div className="kd-content">
           <div className="kd-card" role="status">
-            Loading local desktop state…
+            {notice || "Loading local desktop state…"}
           </div>
         </div>
       </main>
@@ -292,14 +274,16 @@ export function App(): JSX.Element {
 
   const appName = snapshot.app_name;
   const engineLabel =
-    snapshot.settings.first_run.selected_asr_model_id ?? "whisper-base-en-q5_1";
-  const hotkeyDisplay = formatHotkeyForOs(snapshot.settings.hotkey.primary_binding, osSkin);
-  const hotkeyModeLabel =
-    snapshot.settings.hotkey.mode === "push_to_talk" ? "Push-to-talk" : "Toggle mode";
+    snapshot.settings.first_run.selected_asr_model_id ?? "No model selected";
+  const firstRun = snapshot.settings.first_run;
+  const hotkeyDisplay = firstRun.hotkey_registered
+    ? formatHotkeyForOs(snapshot.settings.hotkey.primary_binding, osSkin)
+    : "Check shortcut";
+  const toggle = snapshot.settings.hotkey.mode === "toggle";
 
   return (
-    <div className="kd-shell" data-os={osSkin}>
-      <NavRail
+    <div className="kd-shell" data-os={osSkin} data-pinned={Boolean(restore)}>
+      {!restore && <NavRail
         activeSection={activeSection}
         appName={appName}
         engineLabel={engineLabel}
@@ -309,40 +293,43 @@ export function App(): JSX.Element {
         onSelectSection={setActiveSection}
         onChangeOsSkin={setOsSkin}
         onChangeTheme={setThemePref}
-      />
+      />}
 
       <div className="kd-stage">
         <CapsuleHud
           capsule={capsule}
           hotkeyLabel={hotkeyDisplay}
-          latestHeld={heldUtterances[0] ?? null}
-          onSimulateState={handleSimulateCapsule}
-          onRecoverHeld={(id, copyOnly) => void handleRecoverHeld(id, copyOnly)}
-          onDiscardHeld={(id) => void handleDiscardHeld(id)}
+          view={view} enabled={enabled} pinned={Boolean(restore)} toggle={toggle}
+          onPin={() => void pin()}
+          onDismiss={() => setCapsule({ state: "idle" })}
           onKeepRefused={() => void handleKeepRefused()}
           onDiscardRefused={() => void handleDiscardRefused()}
           onNavigate={setActiveSection}
         />
 
-        <main className="kd-content">
+        {notice && <div role="status" className="ls-notice">{notice} <button className="ls-link" onClick={() => setNotice("")}>Dismiss</button></div>}
+        {!restore && <main className="kd-content">
           {activeSection === "home" && (
             <HomeView
               cleanupDial={snapshot.settings.cleanup.default_dial}
               cleanupPending={cleanupPending}
               doctor={doctor}
-              engineLabel={engineLabel}
+              modelReady={firstRun.asr_runtime?.adapter_ready === true}
+              shortcutError={firstRun.hotkey_registration_error}
               heldUtterances={heldUtterances}
               historySessions={historySessions}
               hotkeyDisplay={hotkeyDisplay}
-              hotkeyModeLabel={hotkeyModeLabel}
+              toggle={toggle}
               lexiconCount={lexicon.length}
-              osSkin={osSkin}
               onCycleHotkey={() => void handleCycleHotkey()}
               onCleanupChange={(dial) => void handleCleanupChange(dial)}
               onRecoverHeld={(id, copyOnly) => void handleRecoverHeld(id, copyOnly)}
               onDiscardHeld={(id) => void handleDiscardHeld(id)}
               onNavigate={setActiveSection}
-            />
+            >
+              <ListeningPanel view={view} change={v => void changeView(v)}
+                enabled={enabled} enable={v => void enable(v)} capsule={capsule} busy={switching} />
+            </HomeView>
           )}
 
           {activeSection === "lexicon" && (
@@ -399,11 +386,16 @@ export function App(): JSX.Element {
               sessions={historySessions}
               snapshot={snapshot}
               onSelectModel={async (modelId) => {
-                setSnapshot(await selectLocalAsrModel(modelId));
+                if (enabled && !(await enable(false))) return;
+                try { setSnapshot(await selectLocalAsrModel(modelId)); }
+                catch { setNotice("Could not switch model. Finish dictation and check the model file."); }
               }}
               onInstallLocalModel={async (modelId) => {
-                const next = await pickAndInstallModelArtifact(modelId);
-                if (next) setSnapshot(next);
+                if (enabled && !(await enable(false))) return;
+                try {
+                  const next = await pickAndInstallModelArtifact(modelId);
+                  if (next) setSnapshot(next);
+                } catch { setNotice("Import failed. Choose the matching verified model file."); }
               }}
               onChangeHotkeyBinding={async (binding) => {
                 setSnapshot(await updateHotkeyBinding(binding));
@@ -423,18 +415,30 @@ export function App(): JSX.Element {
                 setHistoryNote(await exportHistoryItem(sessionId));
               }}
               onDeleteSession={async (sessionId) => {
-                setHistorySessions(await removeHistorySession(sessionId));
+                try {
+                  setHistorySessions(await removeHistorySession(sessionId));
+                  setActiveAudio(null);
+                  setHeldUtterances(await fetchHeldUtterances());
+                  setCapsule(c => c.utteranceId === sessionId ? { state: "idle" } : c);
+                  setHistoryNote("Session deleted.");
+                } catch { setHistoryNote("Could not delete this session. Finish dictating and retry."); }
               }}
               onPurgeHistory={async () => {
-                setHistoryNote(await purgeAllHistory());
-                setHistorySessions([]);
+                try {
+                  const result = await purgeAllHistory();
+                  setHistorySessions([]);
+                  setHeldUtterances([]);
+                  setActiveAudio(null);
+                  setHistoryNote(result);
+                  setCapsule({ state: "idle" });
+                } catch { setHistoryNote("Could not clear history. Finish dictating and retry."); }
               }}
               onRefreshHistory={async () => {
                 setHistorySessions(await fetchRecentHistory(8));
               }}
             />
           )}
-        </main>
+        </main>}
       </div>
     </div>
   );

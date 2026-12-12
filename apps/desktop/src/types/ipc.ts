@@ -169,6 +169,7 @@ export interface AppSnapshot {
     };
     privacy: {
       history_retention_days: number;
+      ephemeral_wal_enabled: boolean;
       local_context_enabled: boolean;
       local_ocr_enabled: boolean;
     };
@@ -298,6 +299,7 @@ let previewSnapshotState: AppSnapshot = {
     },
     privacy: {
       history_retention_days: 30,
+      ephemeral_wal_enabled: true,
       local_context_enabled: false,
       local_ocr_enabled: false,
     },
@@ -381,17 +383,7 @@ let previewCapsule: CapsuleStateSnapshot = {
   utteranceId: "utt_01j9preview01",
 };
 
-let previewHeld: HeldUtteranceDto[] = [
-  {
-    id: "held_01j9focus",
-    text: "Run cargo test across the workspace before tagging the release candidate.",
-    rawText: "um run cargo test across the workspace before tagging the release candidate",
-    reason: "focus_changed",
-    targetApp: "Cursor",
-    createdAtMs: Date.now() - 48_000,
-    expiresAtMs: null,
-  },
-];
+let previewHeld: HeldUtteranceDto[] = [];
 
 let previewLexicon: LexiconEntryDto[] = [
   {
@@ -603,7 +595,7 @@ export async function fetchCapsuleState(): Promise<CapsuleStateSnapshot> {
   try {
     return await invoke<CapsuleStateSnapshot>("get_capsule_state");
   } catch {
-    return structuredClone(previewCapsule);
+    return { state: "idle" };
   }
 }
 
@@ -647,7 +639,7 @@ export async function recoverHeldUtterance(
         utteranceId: id,
       };
     } else if (typeof navigator.clipboard?.writeText === "function") {
-      await navigator.clipboard.writeText(text).catch(() => {});
+      await navigator.clipboard.writeText(text);
     }
     return text;
   }
@@ -670,7 +662,7 @@ export async function fetchPersonalLexicon(): Promise<LexiconEntryDto[]> {
   try {
     return await invoke<LexiconEntryDto[]>("list_personal_lexicon");
   } catch {
-    return structuredClone(previewLexicon);
+    return [];
   }
 }
 
@@ -714,12 +706,12 @@ export async function removePersonalLexicon(id: string): Promise<void> {
   await invoke<void>("delete_personal_lexicon_entry", { id });
 }
 
-export async function fetchSystemDoctorReport(osHint: OsSkin): Promise<SystemDoctorReport> {
+export async function fetchSystemDoctorReport(osHint: OsSkin): Promise<SystemDoctorReport | null> {
   if (isTauri()) {
     try {
       return await invoke<SystemDoctorReport>("get_system_doctor_report");
     } catch {
-      // Fallback below if running against an older daemon snapshot
+      return null;
     }
   }
   if (osHint === "windows") {
@@ -887,7 +879,7 @@ export async function fetchConductorAuditLog(): Promise<ConductorAuditEntry[]> {
   try {
     return await invoke<ConductorAuditEntry[]>("list_conductor_audit_log");
   } catch {
-    return structuredClone(previewAudit);
+    return [];
   }
 }
 
@@ -1013,4 +1005,16 @@ export async function purgeAllHistory(): Promise<string> {
   }
   const out = await invoke<RawHistoryPurgeOutcome>("purge_history");
   return `Purged ${out.sessions_deleted} sessions and ${out.audio_files_removed} audio files.`;
+}
+
+export async function setLivePreview(enabled: boolean): Promise<boolean> {
+  return isTauri() && invoke<boolean>("set_live_preview", { enabled });
+}
+
+export async function pinListeningView(
+  enabled: boolean,
+  restore: [number, number] | null,
+): Promise<[number, number]> {
+  if (!isTauri()) return [900, 600];
+  return invoke<[number, number]>("pin_listening_view", { enabled, restore });
 }

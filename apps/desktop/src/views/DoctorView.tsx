@@ -124,7 +124,7 @@ export function DoctorView({
                     : "PipeWire / PulseAudio"}
               </span>
             </div>
-            {doctor?.microphoneGranted !== false ? (
+            {doctor?.microphoneGranted ? (
               <span className="kd-badge kd-badge-good">Granted</span>
             ) : (
               <button
@@ -148,7 +148,7 @@ export function DoctorView({
               </strong>
               <span style={{ color: "var(--muted)" }}>Focus binding &amp; password refusal</span>
             </div>
-            {doctor?.accessibilityGranted !== false ? (
+            {doctor?.accessibilityGranted ? (
               <span className="kd-badge kd-badge-good">Verified</span>
             ) : (
               <button
@@ -196,7 +196,7 @@ export function DoctorView({
             </code>
           </div>
           <p style={{ margin: "6px 0 0", fontSize: "var(--text-xs)", color: "var(--muted)" }}>
-            Backend: <strong style={{ color: "var(--ink)" }}>{doctor?.hotkeyBackend ?? "Active"}</strong>
+            Backend: <strong style={{ color: "var(--ink)" }}>{doctor?.hotkeyBackend ?? "Unavailable"}</strong>
           </p>
         </section>
 
@@ -205,13 +205,13 @@ export function DoctorView({
           <div className="kd-list-row">
             <span>Secure Input Active</span>
             <span className={doctor?.secureInputActive ? "kd-badge kd-badge-shield" : "kd-badge kd-badge-good"}>
-              {doctor?.secureInputActive ? "Protected Hold" : "Clear"}
+              {!doctor ? "Unavailable" : doctor.secureInputActive ? "Protected Hold" : "Clear"}
             </span>
           </div>
           <div className="kd-list-row">
             <span>Ephemeral WAL Audio</span>
             <span className="kd-badge kd-badge-good">
-              {doctor?.ephemeralWalEnabled !== false ? "Unlink on Inject" : "Standard"}
+              {!doctor ? "Unavailable" : doctor.ephemeralWalEnabled ? "Unlink on Inject" : "Standard"}
             </span>
           </div>
           <div className="kd-list-row">
