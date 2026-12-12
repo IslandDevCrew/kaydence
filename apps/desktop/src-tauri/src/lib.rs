@@ -1673,6 +1673,25 @@ enum HotkeyShortcutRole {
 
 #[cfg(desktop)]
 impl HotkeyRuntimeHandle {
+    /// Native macOS Quit can run the Metal device's C++ destructor while
+    /// shortcut callbacks still own the runtime. Drop the loaded processor
+    /// explicitly, without waiting for the last clone of the callback.
+    #[cfg(target_os = "macos")]
+    fn release_asr_on_exit(&self) {
+        let runtime = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(runtime) = runtime {
+            let processor = {
+                let mut guard = runtime.lock().unwrap_or_else(|e| e.into_inner());
+                guard.capsule_state.preview.set_enabled(false);
+                std::mem::replace(
+                    &mut guard.processor,
+                    Box::new(pipeline::default_runtime_pipeline(None, None)),
+                )
+            };
+            drop(processor);
+        }
+    }
+
     fn set_runtime(&self, runtime: Arc<Mutex<HotkeyRuntime>>) {
         *self
             .inner
@@ -4852,6 +4871,12 @@ pub fn run() {
         {
             api.prevent_exit();
         }
+        // A close-to-tray request must keep the warm engine. Only run
+        // after the event loop commits to terminating the application.
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Exit => {
+            app.state::<HotkeyRuntimeHandle>().release_asr_on_exit();
+        }
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen {
             has_visible_windows: false,
@@ -6464,6 +6489,25 @@ mod tests {
             complete_asr_runtime_update(&state, Err(AsrRuntimeUpdateError::RuntimePoisoned))
                 .unwrap_err();
         assert_eq!(lock_error, "ASR runtime lock poisoned");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quitting_drops_the_processor_even_with_a_retained_hotkey_callback() {
+        let calls = Arc::new(Mutex::new(0));
+        let runtime = HotkeyRuntime::new_wal_only(tmp())
+            .unwrap()
+            .with_processor(Box::new(WarmupProcessor {
+                calls: calls.clone(),
+            }));
+        let callback = Arc::new(Mutex::new(runtime));
+        let handle = HotkeyRuntimeHandle::default();
+        handle.set_runtime(callback.clone());
+        assert_eq!(Arc::strong_count(&calls), 2);
+        handle.release_asr_on_exit();
+        handle.release_asr_on_exit();
+        assert_eq!(Arc::strong_count(&calls), 1);
+        assert_eq!(Arc::strong_count(&callback), 1);
     }
 
     #[test]
