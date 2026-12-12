@@ -174,13 +174,16 @@ impl CapsuleStateStore {
         }
     }
 
-    pub fn record_transient_refusal(&self, entry: HeldUtteranceDto) -> CapsuleStateSnapshot {
+    pub fn record_transient_refusal(
+        self: &Arc<Self>,
+        entry: HeldUtteranceDto,
+    ) -> CapsuleStateSnapshot {
         let now_ms = entry.created_at_ms;
         self.prune_expired(now_ms);
         let snap = CapsuleStateSnapshot {
             state: "refused".to_string(),
-            text: Some(entry.text.clone()),
-            raw_text: Some(entry.raw_text.clone()),
+            text: None,
+            raw_text: None,
             reason: Some(entry.reason.clone()),
             rms: None,
             latency_ms: None,
@@ -192,9 +195,38 @@ impl CapsuleStateStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         items.retain(|existing| existing.id != entry.id);
+        // Only a deliberate Keep may expose text to the WebView. Expire the
+        // Rust copy even if nobody opens the window or queries the store.
+        let id = entry.id.clone();
         items.insert(0, entry);
         drop(items);
-        self.set_snapshot(snap)
+        let store = Arc::downgrade(self);
+        let result = self.set_snapshot(snap);
+        let timer = std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(SECURE_REFUSAL_TTL_MS));
+            if let Some(store) = store.upgrade() {
+                store.expire_refusal(&id);
+            }
+        });
+        if timer.is_err() {
+            if let Some(id) = result.utterance_id.as_deref() {
+                self.expire_refusal(id);
+            }
+            return self.snapshot(now_ms);
+        }
+        result
+    }
+
+    fn expire_refusal(&self, id: &str) {
+        let mut items = self
+            .transient_refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = items.len();
+        items.retain(|item| item.id != id || item.status != "refused");
+        if items.len() != before {
+            self.clear_if_matching_utterance(id);
+        }
     }
 
     pub fn list_transient(&self, now_ms: u64) -> Vec<HeldUtteranceDto> {
@@ -202,7 +234,10 @@ impl CapsuleStateStore {
         self.transient_refused
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .iter()
+            .filter(|item| item.status == "held")
+            .cloned()
+            .collect()
     }
 
     pub fn resolve_transient_recovery(
@@ -221,14 +256,9 @@ impl CapsuleStateStore {
 
         if copy_to_clipboard {
             if is_refused {
-                let entry = items.remove(pos);
-                drop(items);
-                self.clear_if_matching_utterance(id);
-                Some((entry, TransientRecoveryAction::CopyClipboard))
-            } else {
-                let entry = items[pos].clone();
-                Some((entry, TransientRecoveryAction::CopyClipboard))
+                return None;
             }
+            Some((items[pos].clone(), TransientRecoveryAction::CopyClipboard))
         } else if is_refused {
             // `[Keep held]` in memory for this session (clears the 15s countdown
             // while remaining transient-only — still never written to SQLite).
@@ -242,14 +272,13 @@ impl CapsuleStateStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if snap.utterance_id.as_deref() == Some(id) {
                 snap.state = "held".to_string();
+                snap.text = Some(entry.text.clone());
                 snap.expires_at_ms = None;
             }
             Some((entry, TransientRecoveryAction::KeepHeldInMemory))
         } else {
-            // Already held in memory -> consume and deliver (`Recover & Paste`).
-            let entry = items.remove(pos);
-            drop(items);
-            self.clear_if_matching_utterance(id);
+            // Consume only after a confirmed delivery.
+            let entry = items[pos].clone();
             Some((entry, TransientRecoveryAction::DeliverAndConsume))
         }
     }
@@ -1068,12 +1097,13 @@ fn recover_held_utterance(
                         &mut injector,
                         events::SessionId::new(ulid::Ulid::new()),
                         &entry.text,
-                        inject::UnknownFieldPolicy::Lenient,
+                        inject::UnknownFieldPolicy::Strict,
                         false,
                     );
                     if !matches!(outcome, events::SessionEvent::Injected { .. }) {
-                        inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                        return Err("Insert unavailable. Text is still held.".into());
                     }
+                    capsule.discard_transient(trimmed, now_ms);
                     let snap = capsule.set_snapshot(CapsuleStateSnapshot {
                         state: "delivered".to_string(),
                         text: Some(entry.text.clone()),
@@ -1121,23 +1151,17 @@ fn recover_held_utterance(
             // Copy to clipboard without consuming the Held card (matches preview IPC).
             inject::copy_text_to_clipboard(&text, false).map_err(|err| err.0)?;
         } else {
-            // `Recover & Paste` / `Paste here`: inject into focused target (falling
-            // back to clipboard when focus is inside Kaydence), resolve the Held
-            // session in SQLite, and emit `"delivered"`.
+            // An explicit Copy is separate from successful insertion.
             let mut injector = inject::platform_injector();
             let outcome = inject::inject_committed_text(
                 &mut injector,
                 session_id,
                 &text,
-                inject::UnknownFieldPolicy::Lenient,
+                inject::UnknownFieldPolicy::Strict,
                 false,
             );
-            let method = match outcome {
-                events::SessionEvent::Injected { method, .. } => method,
-                _ => {
-                    inject::copy_text_to_clipboard(&text, false).map_err(|err| err.0)?;
-                    events::InjectMethod::ClipboardRestore
-                }
+            let events::SessionEvent::Injected { method, .. } = outcome else {
+                return Err("Insert unavailable. Text is still held.".into());
             };
             store
                 .record_event(&events::SessionEvent::Injected {
@@ -3504,6 +3528,17 @@ impl HotkeyRuntime {
                         });
                     }
                     println!("Kaydence injection outcome: event={event:?}");
+                } else if events
+                    .iter()
+                    .any(|e| matches!(e, events::SessionEvent::Failed { .. }))
+                {
+                    self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                        state: "error".into(),
+                        reason: Some(
+                            "Transcription incomplete. Nothing inserted. Check History.".into(),
+                        ),
+                        ..Default::default()
+                    });
                 } else {
                     self.capsule_state
                         .set_snapshot(CapsuleStateSnapshot::default());
@@ -6937,12 +6972,24 @@ mod tests {
         let snap = runtime.capsule_state.snapshot(now_ms);
         assert_eq!(snap.state, "refused");
         assert_eq!(snap.reason.as_deref(), Some("secure_field"));
-        assert_eq!(snap.text.as_deref(), Some("Hello captain."));
+        assert!(snap.text.is_none() && snap.raw_text.is_none());
         assert!(snap.expires_at_ms.is_some());
 
         let transient = runtime.capsule_state.list_transient(now_ms);
-        assert_eq!(transient.len(), 1);
-        assert!(transient[0].transient_only);
+        assert!(transient.is_empty());
+        assert!(runtime
+            .capsule_state
+            .resolve_transient_recovery(&id.0.to_string(), true, now_ms)
+            .is_none());
+        assert_eq!(
+            runtime
+                .capsule_state
+                .transient_refused
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // 5. Expires cleanly after 15 seconds.
         let expired = runtime
@@ -6957,6 +7004,46 @@ mod tests {
             "idle"
         );
         let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn refusal_disappears_unless_explicitly_kept() {
+        let store = Arc::new(CapsuleStateStore::default());
+        let now = any_unix_ms();
+        for id in ["keep", "expire"] {
+            let snap = store.record_transient_refusal(HeldUtteranceDto {
+                id: id.into(),
+                text: "secret".into(),
+                raw_text: "raw".into(),
+                reason: "secure_field".into(),
+                status: "refused".into(),
+                created_at_ms: now,
+                expires_at_ms: Some(now + SECURE_REFUSAL_TTL_MS),
+                transient_only: true,
+                target_app: None,
+            });
+            assert!(snap.text.is_none() && snap.raw_text.is_none());
+        }
+        assert!(store.list_transient(now).is_empty());
+        let (entry, action) = store
+            .resolve_transient_recovery("keep", false, now)
+            .unwrap();
+        assert_eq!(action, TransientRecoveryAction::KeepHeldInMemory);
+        assert_eq!(entry.text, "secret");
+        store.expire_refusal("keep");
+        store.expire_refusal("expire");
+        assert_eq!(store.snapshot(now).state, "idle");
+        assert_eq!(
+            store.list_transient(now + SECURE_REFUSAL_TTL_MS),
+            vec![entry]
+        );
+        assert!(store
+            .resolve_transient_recovery("expire", false, now)
+            .is_none());
+        assert!(store
+            .resolve_transient_recovery("keep", false, now)
+            .is_some());
+        assert_eq!(store.list_transient(now).len(), 1);
     }
 
     #[test]

@@ -195,6 +195,8 @@ pub fn committed_text(events: &[SessionEvent]) -> Option<CommittedText> {
 
     for event in events {
         match event {
+            // A successful fragment must never mark a failed capture delivered.
+            SessionEvent::Failed { .. } => return None,
             SessionEvent::CleanFinal {
                 id: event_id, text, ..
             } => {
@@ -587,6 +589,30 @@ mod tests {
         );
         assert!(committed_text(&events).is_none());
         let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn incomplete_passes_are_never_committed() {
+        let id = session_id();
+        let mut events = [
+            SessionEvent::RawFinal {
+                id,
+                text: "fragment".into(),
+            },
+            SessionEvent::CleanFinal {
+                id,
+                text: "Fragment.".into(),
+                dial: CleanupDial::Light,
+            },
+            SessionEvent::Failed {
+                id,
+                stage: Stage::Recognize,
+                error: "second pass".into(),
+            },
+        ];
+        assert_eq!(committed_text(&events), None);
+        events.reverse();
+        assert_eq!(committed_text(&events), None);
     }
 
     #[test]
