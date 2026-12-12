@@ -63,17 +63,28 @@ run_check() {
 import os, pathlib, re, sys
 
 target_dir = pathlib.Path(sys.argv[1])
-build_root = target_dir / "build"
-if not build_root.is_dir():
-    print(f"FAIL: cargo build directory not found: {build_root}", file=sys.stderr)
+in_gha = os.environ.get("GITHUB_ACTIONS") == "true"
+
+def emit_fail(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr)
+    if in_gha:
+        print(f"::error::{msg}", file=sys.stdout)
+
+if not target_dir.is_dir():
+    emit_fail(f"cargo target directory not found: {target_dir}")
     sys.exit(2)
 
+build_root = target_dir / "build"
+# Before Cargo 1.100 the unit ID was appended to the package name.
+# A shared cache can contain both layouts. Check every matching build.
+find_dirs = build_root.glob if build_root.is_dir() else target_dir.rglob
 whisper_dirs = sorted(
-    p for p in build_root.glob("whisper-rs-sys-*/out/build")
-    if p.is_dir()
+    p for pattern in ("whisper-rs-sys-*/out/build", "whisper-rs-sys/*/out/build")
+    for p in find_dirs(pattern) if p.is_dir()
 )
+
 if not whisper_dirs:
-    print(f"FAIL: no whisper-rs-sys-*/out/build directory found under {build_root}", file=sys.stderr)
+    emit_fail(f"no whisper-rs-sys out/build directory found under {target_dir}")
     sys.exit(2)
 
 REQUIRED_TARGETS = ("ggml-cpu", "ggml-base", "whisper")
@@ -177,11 +188,11 @@ for wdir in whisper_dirs:
 
 if errors:
     for err in errors:
-        print(f"FAIL: {err}", file=sys.stderr)
+        emit_fail(err)
     sys.exit(1)
 
 if not overall_ok:
-    print("FAIL: no valid optimized whisper-rs-sys build artifacts verified", file=sys.stderr)
+    emit_fail("no valid optimized whisper-rs-sys build artifacts verified")
     sys.exit(1)
 
 print("RESULT: PASS — Windows whisper.cpp release optimization (/O2) verified.")
@@ -242,6 +253,15 @@ PY
   fi
   run_check "$tmp/good-msbuild" >/dev/null
   run_check "$tmp/good-ninja" >/dev/null
+  local units="$tmp/current/build/whisper-rs-sys"
+  mkdir -p "$units"
+  cp -R "$tmp/good-msbuild/build/whisper-rs-sys-12345" "$units/12345"
+  run_check "$tmp/current" >/dev/null
+  cp -R "$tmp/broken-od/build/whisper-rs-sys-12345" "$units/67890"
+  if run_check "$tmp/current" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL: optimized unit masked an unoptimized unit" >&2
+    exit 1
+  fi
   echo "SELF-TEST PASS: broken UTF-16LE tlogs rejected; optimized MSBuild & Ninja builds verified."
 }
 

@@ -1,4 +1,5 @@
 import { BrandMarkV3, UiIcon, type UiIconName } from "./BrandMark";
+import { isTauriRuntime } from "../types/ipc";
 import type { NavSection, OsSkin, ThemePreference } from "../types/ipc";
 
 const NAV_ITEMS: ReadonlyArray<{
@@ -7,10 +8,10 @@ const NAV_ITEMS: ReadonlyArray<{
   icon: UiIconName;
   shortcut: string;
 }> = [
-  { id: "home", label: "Calm Home", icon: "home", shortcut: "1" },
+  { id: "home", label: "Dictate", icon: "home", shortcut: "1" },
   { id: "lexicon", label: "Personal Lexicon", icon: "lexicon", shortcut: "2" },
   { id: "doctor", label: "System Doctor", icon: "doctor", shortcut: "3" },
-  { id: "conductor", label: "Conductor Gate", icon: "conductor", shortcut: "4" },
+  { id: "conductor", label: "Conductor", icon: "conductor", shortcut: "4" },
   { id: "history", label: "History & Settings", icon: "history", shortcut: "5" },
 ];
 
@@ -43,7 +44,7 @@ export function NavRail({
         <BrandMarkV3 className="kd-brand-icon" />
         <div className="kd-brand-text">
           <strong>{appName}</strong>
-          <span>Local voice · {engineLabel}</span>
+          <span>{engineLabel === "whisper-base-en-q5_1" ? "Whisper · Base EN" : engineLabel}</span>
         </div>
       </div>
 
@@ -99,8 +100,8 @@ export function NavRail({
           </div>
         </div>
 
-        <div>
-          <div className="kd-control-group-label">OS Skin</div>
+        {!isTauriRuntime() && <div>
+          <div className="kd-control-group-label">Preview platform</div>
           <div className="kd-mini-seg" role="group" aria-label="Desktop OS skin">
             {(
               [
@@ -119,11 +120,11 @@ export function NavRail({
               </button>
             ))}
           </div>
-        </div>
+        </div>}
 
         <div className="kd-rail-trust">
           <span className="kd-status-dot" aria-hidden="true" />
-          <span>No account · 0 egress · Ephemeral WAL</span>
+          <span>{isTauriRuntime() ? "Local model · no account" : "Design preview"}</span>
         </div>
       </div>
     </aside>

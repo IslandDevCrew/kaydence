@@ -50,14 +50,29 @@ Rules:
 | Stage | Module | Contract |
 |---|---|---|
 | Capture | `audio/` | Mic → ring buffer → WAL file; emits `AudioChunk` |
-| Gate | `audio/` (VAD submodule) | Silero VAD; emits speech-only chunks |
-| Recognize | `engine/` | Chunks → `Partial(text)` stream → `RawFinal(text)` |
+| Gate | `audio/` (VAD submodule) | Energy-based speech detection. Silero remains proposed under ADR-0016. |
+| Preview | `live_preview.rs` | Optional CPU decoder → revisable draft for the main window only (ADR-0028) |
+| Recognize | `engine/` | Joined speech after release → final recognition under ADR-0024 |
 | Clean | `cleanup/` | `RawFinal` + dial + profile → `CleanFinal(text)` |
 | Personalize | `dictionary/` | Term boosting (pre-ASR hints) + post-pass replacement + snippets |
 | Target | `profiles/` | Frontmost-app detection → `AppProfile` (tone, dial override, prompt) |
 | Deliver | `inject/` | `CleanFinal` → focused field; fallback clipboard w/ restore |
 | Remember | `history/` | Persist session row: audio path, raw, clean, app, timings |
 | Configure | `settings/` | Single source of config truth; typed; hot-reload |
+
+### Listening views and final delivery
+
+[ADR-0028](decisions/0028-local-dictation-preview.md) allows live drafts for the
+current window. A separate worker reads up to ten seconds of already-written
+audio from the local recovery file. It checks app identity and field eligibility
+before and after decoding. Closing the window or changing the model revokes the
+preview. Stopping capture invalidates late results.
+
+A draft is display-only. The final path alone supplies text for delivery and
+history. Split compares successive recognition results. The separate predictive
+suggestions in ADR-0005 remain future work. A failed segment blocks automatic
+delivery of an incomplete transcript. History expiry uses the database creation
+time, independent of the elapsed session clock.
 
 ## 4. Event contract (the only coupling allowed between stages)
 

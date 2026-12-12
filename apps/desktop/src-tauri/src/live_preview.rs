@@ -1,0 +1,266 @@
+//! P1-1a. An opt-in, revisable view of the latest ten seconds. A worker
+//! owns its own CPU decoder only during capture. No callback, history,
+//! injection, cleanup or final-pass engine ever receives these drafts.
+
+use crate::{
+    audio::{
+        vad::{EnergyVad, VadDetector, DEFAULT_FRAME_SAMPLES},
+        wal,
+    },
+    engine::{self, AsrRequest, EngineLane, LocalAsrAdapterSpec, LocalAsrAdapterState},
+    events::{SessionEvent, SessionId},
+    focus_target,
+    inject::{self, FieldKind, FocusTarget, TextInjector},
+    models,
+    profiles::{self, ResolveSessionTarget, SessionTarget},
+    settings::FirstRunAsrRuntimeStatus,
+    CapsuleStateSnapshot, CapsuleStateStore, MAIN_WINDOW_LABEL, SESSION_STATE_EVENT,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tauri::{Emitter, Manager};
+
+const MODEL: &str = "whisper-base-en-q5_1";
+const INTERVAL: Duration = Duration::from_millis(180);
+
+pub(super) fn supported(status: &FirstRunAsrRuntimeStatus) -> bool {
+    cfg!(feature = "asr-whisper")
+        && status.adapter_ready
+        && status.selected_model_id.as_deref() == Some(MODEL)
+        && status.runtime.as_deref() == Some("whisper.cpp")
+        && matches!(status.lane.as_deref(), Some("gpu" | "cpu"))
+}
+
+#[derive(Debug)]
+struct Request {
+    id: SessionId,
+    bound: FocusTarget,
+    wal: PathBuf,
+}
+
+#[derive(Default, Debug)]
+struct Grant {
+    enabled: bool,
+    active: Option<SessionId>,
+    pending: Option<Request>,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Preview {
+    grant: Mutex<Grant>,
+    // A slow decoder can cost the next capture its preview, never queue one.
+    worker: Mutex<()>,
+}
+
+impl Preview {
+    pub(super) fn set_enabled(&self, enabled: bool) -> bool {
+        let Ok(mut grant) = self.grant.lock() else {
+            return false;
+        };
+        if !enabled {
+            *grant = Grant::default();
+        }
+        grant.enabled = enabled;
+        enabled
+    }
+
+    pub(super) fn stop(&self) {
+        if let Ok(mut grant) = self.grant.lock() {
+            grant.active = None;
+            grant.pending = None;
+        }
+    }
+
+    pub(super) fn arm(
+        &self,
+        id: SessionId,
+        target: &SessionTarget,
+        dir: &Path,
+        injector: &dyn TextInjector,
+    ) {
+        if !self.grant.lock().is_ok_and(|g| g.enabled) {
+            return;
+        }
+        let bound = focus_target(target);
+        if !bound.verified || injector.focused_field() != FieldKind::Editable {
+            return;
+        }
+        if let Ok(mut grant) = self.grant.lock() {
+            if grant.enabled {
+                grant.active = Some(id);
+                grant.pending = Some(Request {
+                    id,
+                    bound,
+                    wal: dir.join(format!("{}.wav", id.0)),
+                });
+            }
+        }
+    }
+
+    fn active(&self, id: SessionId) -> bool {
+        self.grant.lock().is_ok_and(|g| g.active == Some(id))
+    }
+
+    // Serialize only the final eligibility check and publication with stop.
+    // Do not put a partial in the replayable capsule snapshot.
+    fn publish(&self, id: SessionId, emit: impl FnOnce()) {
+        if let Ok(grant) = self.grant.lock() {
+            if grant.active == Some(id) {
+                emit();
+            }
+        }
+    }
+}
+
+pub(super) fn launch<R: tauri::Runtime>(app: &tauri::AppHandle<R>, snap: &CapsuleStateSnapshot) {
+    let store = Arc::clone(&*app.state::<Arc<CapsuleStateStore>>());
+    let Ok(mut grant) = store.preview.grant.lock() else {
+        return;
+    };
+    let Some(job) = grant.pending.as_ref() else {
+        return;
+    };
+    if snap.utterance_id.as_deref() != Some(&job.id.0.to_string()) {
+        return;
+    }
+    let Some(job) = grant.pending.take() else {
+        return;
+    };
+    drop(grant);
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("speech-draft".into())
+        .spawn(move || {
+            let preview = &store.preview;
+            let Ok(_exclusive) = preview.worker.try_lock() else {
+                return;
+            };
+            if !preview.active(job.id) {
+                return;
+            }
+            let Ok(dir) = app.path().app_data_dir() else {
+                return;
+            };
+            let Some(mut decoder) = local_decoder(&dir.join("models")) else {
+                return;
+            };
+            let mut resolver = profiles::platform_target_resolver();
+            let inspector = inject::platform_injector();
+            run(
+                preview,
+                job,
+                &mut decoder,
+                &mut resolver,
+                &inspector,
+                |draft| {
+                    let _ = app.emit_to(MAIN_WINDOW_LABEL, SESSION_STATE_EVENT, draft);
+                },
+            );
+        });
+}
+
+/// Recheck the pinned bytes on the worker before loading. A singleton CPU
+/// stack excludes fallback, remote lanes and the final decoder's GPU context.
+fn local_decoder(models_dir: &Path) -> Option<engine::EngineStack> {
+    let registry = models::ModelRegistry::embedded().ok()?;
+    let model = registry.require(MODEL).ok()?;
+    let path = model.artifact_path(models_dir).ok()?;
+    let size = path.metadata().ok()?.len();
+    if model.runtime != "whisper.cpp"
+        || size > engine::DEFAULT_RESIDENT_MODEL_CAP_BYTES
+        || models::hash_file_sha256(&path).ok()? != model.sha256
+    {
+        return None;
+    }
+    let spec = LocalAsrAdapterSpec {
+        model_id: MODEL.into(),
+        runtime: model.runtime.clone(),
+        artifact_size_bytes: size,
+        artifact_path: path,
+        lane: EngineLane::LocalCpu,
+    };
+    Some(engine::local_asr_stack(
+        LocalAsrAdapterState::VerifiedArtifact { spec },
+    ))
+}
+
+fn run(
+    preview: &Preview,
+    job: Request,
+    decoder: &mut engine::EngineStack,
+    resolver: &mut dyn ResolveSessionTarget,
+    inspector: &dyn TextInjector,
+    mut emit: impl FnMut(&CapsuleStateSnapshot),
+) {
+    let mut draft = CapsuleStateSnapshot {
+        state: "listening".into(),
+        utterance_id: Some(job.id.0.to_string()),
+        ..Default::default()
+    };
+    let mut seen = 0;
+    let mut safe = || {
+        let current = focus_target(&resolver.resolve_session_target());
+        inject::verify_focus_binding(&job.bound, &current).is_ok()
+            && inspector.focused_field() == FieldKind::Editable
+    };
+    // Checking after every read and decode makes a failed focus check final
+    // for this capture, even if the user switches back to the original app.
+    while preview.active(job.id) {
+        let started = Instant::now();
+        let Ok((total, samples)) = wal::read_live_tail(&job.wal) else {
+            break;
+        };
+        if !safe() || !preview.active(job.id) {
+            break;
+        }
+        if total > seen {
+            let fresh = samples.len().min((total - seen) as usize);
+            let recent = &samples[samples.len() - fresh..];
+            let energy = recent.iter().map(|s| s * s).sum::<f32>();
+            draft.rms = Some((energy / fresh as f32).sqrt());
+            let mut vad = EnergyVad::new(0.01);
+            if samples.len() >= wal::SAMPLE_RATE as usize / 3 {
+                seen = total;
+                if recent
+                    .chunks(DEFAULT_FRAME_SAMPLES)
+                    .any(|f| vad.is_speech(f))
+                {
+                    let request = AsrRequest::new(
+                        job.id,
+                        wal::SAMPLE_RATE,
+                        total - samples.len() as u64,
+                        samples,
+                        vec![],
+                    );
+                    if let Ok(result) = decoder.transcribe(&request) {
+                        draft.text =
+                            result
+                                .events
+                                .into_iter()
+                                .rev()
+                                .find_map(|event| match event {
+                                    SessionEvent::Partial { id, text, .. } if id == job.id => {
+                                        Some(text)
+                                    }
+                                    _ => None,
+                                });
+                    }
+                    if !preview.active(job.id) || !safe() {
+                        break;
+                    }
+                }
+            }
+            preview.publish(job.id, || emit(&draft));
+        }
+        std::thread::sleep(INTERVAL.saturating_sub(started.elapsed()));
+    }
+    draft.text = None;
+    draft.rms = None;
+    preview.publish(job.id, || emit(&draft));
+}
+
+#[cfg(test)]
+mod tests;

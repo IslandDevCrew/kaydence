@@ -159,6 +159,27 @@ pub fn recover(path: &Path) -> Result<Recovered, WalError> {
     })
 }
 
+/// Read only complete samples of an active WAL. Never recover or patch its
+/// placeholder header, nor share a seek cursor with the capture drain.
+#[cfg(desktop)]
+pub(crate) fn read_live_tail(path: &Path) -> Result<(u64, Vec<f32>), WalError> {
+    let mut file = crate::privacy_fs::open_private_read(path)?;
+    let mut header = [0; HEADER_LEN as usize];
+    file.read_exact(&mut header)?;
+    validate_recoverable_header_shape(path, &header)?;
+    let total = file.metadata()?.len().saturating_sub(HEADER_LEN) / 2;
+    let count = total.min(u64::from(SAMPLE_RATE) * 10);
+    file.seek(SeekFrom::Start(HEADER_LEN + (total - count) * 2))?;
+    let mut bytes = vec![0; count as usize * 2];
+    file.read_exact(&mut bytes)?;
+    let samples = bytes
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / i16::MAX as f32)
+        .collect();
+    bytes.fill(0);
+    Ok((total, samples))
+}
+
 /// Recover and read a WAL file back into the engine-facing 16 kHz mono f32
 /// boundary. This is intentionally separate from `WalWriter`: ASR consumes only
 /// audio that has already landed on disk.

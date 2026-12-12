@@ -48,31 +48,17 @@ export function HistorySettingsView({
   onPurgeHistory,
   onRefreshHistory,
 }: HistorySettingsViewProps): JSX.Element {
+  const [confirmPurge, setConfirmPurge] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
 
   const selectedModel =
     snapshot.settings.first_run.selected_asr_model_id ?? "whisper-base-en-q5_1";
-  const candidates = snapshot.settings.first_run.asr_candidates.length
-    ? snapshot.settings.first_run.asr_candidates
-    : [
-        {
-          id: selectedModel,
-          lane: "gpu",
-          runtime: "whisper_cpp",
-          size_mb: 59,
-          min_hw: "Local device",
-          state: "ready" as const,
-          detail: "Verified local artifact",
-          selected: true,
-          recommendation: null,
-        },
-      ];
-
+  const candidates = snapshot.settings.first_run.asr_candidates;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
       <header className="kd-view-head">
         <div>
-          <div className="kd-eyebrow">Local WAL Sessions, Ephemeral Audio &amp; Engine (D8 · D9)</div>
+          <div className="kd-eyebrow">Local audio &amp; text</div>
           <h1>History &amp; Settings</h1>
           <p>
             Inspect local dictation sessions, verify ephemeral WAL audio cleanup, and select
@@ -96,13 +82,24 @@ export function HistorySettingsView({
             className="kd-btn"
             style={{ color: "var(--danger-ink)" }}
             disabled={sessions.length === 0}
-            onClick={() => void onPurgeHistory()}
+            aria-expanded={confirmPurge}
+            onClick={() => setConfirmPurge(!confirmPurge)}
           >
             Purge All History
           </button>
         </div>
       </header>
 
+      {confirmPurge && (
+        <section className="kd-card" aria-label="Confirm history deletion">
+          <p role="alert">Delete all local history, held text, saved session audio and history exports? This cannot be undone.</p>
+          <div style={{ display: "flex", gap: "8px", marginTop: "12px" }}>
+            <button type="button" className="kd-btn" onClick={() => setConfirmPurge(false)}>Cancel</button>
+            <button type="button" className="kd-btn" style={{ color: "var(--danger-ink)" }}
+              onClick={() => { setConfirmPurge(false); void onPurgeHistory(); }}>Delete everything listed</button>
+          </div>
+        </section>
+      )}
       {historyNote ? (
         <div className="kd-card" role="status" style={{ fontSize: "var(--text-xs)" }}>
           {historyNote}
@@ -155,7 +152,7 @@ export function HistorySettingsView({
                       className={
                         isSecure
                           ? "kd-badge kd-badge-shield"
-                          : session.held_reason
+                          : session.held_reason || session.failure || !session.injected_method
                             ? "kd-badge kd-badge-held"
                             : "kd-badge kd-badge-good"
                       }
@@ -164,7 +161,7 @@ export function HistorySettingsView({
                         ? "Refused · Secure Field"
                         : session.held_reason
                           ? `Held · ${session.held_reason}`
-                          : `Delivered · ${session.injected_method ?? "native"}`}
+                          : session.failure ? "Incomplete" : session.injected_method ? `Delivered · ${session.injected_method}` : "Recorded"}
                     </span>
                   </div>
 
@@ -236,7 +233,7 @@ export function HistorySettingsView({
             <div style={{ display: "flex", flexDirection: "column", gap: "9px" }}>
               <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                 <span style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
-                  Offline Speech Model (Idle-TTL Eviction ≤ 250 MB)
+                  Offline speech model
                 </span>
                 <select
                   className="kd-select"
@@ -256,7 +253,7 @@ export function HistorySettingsView({
                 className="kd-btn"
                 onClick={() => void onInstallLocalModel(selectedModel)}
               >
-                Import Verified Local Model File (.bin / .onnx / .gguf)…
+                Import local model…
               </button>
 
               <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
@@ -309,15 +306,15 @@ export function HistorySettingsView({
 
           <section className="kd-card" aria-label="Ephemeral WAL and privacy posture">
             <div className="kd-eyebrow" style={{ marginBottom: "6px" }}>
-              Privacy &amp; Ephemeral WAL Contract (D9)
+              Privacy &amp; recovery
             </div>
             <div className="kd-list-row">
-              <span>WAL Audio Policy</span>
-              <span className="kd-badge kd-badge-good">Unlink on Injected</span>
+              <span>Temporary audio</span>
+              <span className="kd-badge kd-badge-good">{snapshot.settings.privacy.ephemeral_wal_enabled ? "Delete after insertion" : "Retain locally"}</span>
             </div>
             <div className="kd-list-row">
               <span>Secure-Field Refusal</span>
-              <span className="kd-badge kd-badge-shield">15s RAM-only · 0 disk bytes</span>
+              <span className="kd-badge kd-badge-shield">15s to keep text</span>
             </div>
             <div className="kd-list-row">
               <span>Opaque Focus Policy</span>
