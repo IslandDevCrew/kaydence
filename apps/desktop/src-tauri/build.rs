@@ -194,8 +194,18 @@ fn verify_windows_msvc_whisper_release(
         if let Ok(entries) = fs::read_dir(build_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with("whisper-rs-sys-") {
-                    let out_build = entry.path().join("out").join("build");
+                // Cargo 1.100+ separates the package name and unit ID.
+                let mut units = Vec::new();
+                if name == "whisper-rs-sys" {
+                    let children = fs::read_dir(entry.path()).map_err(|err| {
+                        format!("Issue #59 guard: cannot read Whisper units: {err}")
+                    })?;
+                    units.extend(children.flatten().map(|unit| unit.path()));
+                } else if name.to_string_lossy().starts_with("whisper-rs-sys-") {
+                    units.push(entry.path());
+                }
+                for unit in units {
+                    let out_build = unit.join("out").join("build");
                     if out_build.is_dir() && inspect_whisper_out_build(&out_build)? {
                         verified_artifact = true;
                     }
@@ -258,10 +268,12 @@ fn enforce_issue_59_guard() {
     let cmake_cxx_flags_release = env::var("CMAKE_CXX_FLAGS_RELEASE").ok();
     let cl_env = env::var("CL").ok();
 
-    // OUT_DIR is `<target>/<profile>/build/kaydence-<hash>/out`; grandparent is `<target>/<profile>/build`.
-    let cargo_build_dir = env::var_os("OUT_DIR")
-        .map(PathBuf::from)
-        .and_then(|out| out.parent().and_then(Path::parent).map(Path::to_path_buf));
+    // Both build/kaydence-HASH/out and build/kaydence/UNIT/out occur.
+    let out_dir = env::var_os("OUT_DIR").map(PathBuf::from);
+    let cargo_build_dir = out_dir.as_deref().and_then(|out| {
+        out.ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+    });
 
     let cfg = WindowsWhisperEnv {
         target_os: &target_os,
@@ -275,7 +287,7 @@ fn enforce_issue_59_guard() {
         cl_env: cl_env.as_deref(),
     };
 
-    if let Err(reason) = verify_windows_msvc_whisper_release(&cfg, cargo_build_dir.as_deref()) {
+    if let Err(reason) = verify_windows_msvc_whisper_release(&cfg, cargo_build_dir) {
         panic!("{reason}");
     }
 }

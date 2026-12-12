@@ -75,24 +75,16 @@ if not target_dir.is_dir():
     sys.exit(2)
 
 build_root = target_dir / "build"
-if build_root.is_dir():
-    whisper_dirs = sorted(
-        p for p in build_root.glob("whisper-rs-sys-*/out/build")
-        if p.is_dir()
-    )
-else:
-    whisper_dirs = []
-    for root, dirs, _files in os.walk(target_dir):
-        rp = pathlib.Path(root)
-        if rp.name.startswith("whisper-rs-sys-"):
-            cand = rp / "out" / "build"
-            if cand.is_dir():
-                whisper_dirs.append(cand)
-            dirs[:] = []
-    whisper_dirs.sort()
+# Before Cargo 1.100 the unit ID was appended to the package name.
+# A shared cache can contain both layouts. Check every matching build.
+find_dirs = build_root.glob if build_root.is_dir() else target_dir.rglob
+whisper_dirs = sorted(
+    p for pattern in ("whisper-rs-sys-*/out/build", "whisper-rs-sys/*/out/build")
+    for p in find_dirs(pattern) if p.is_dir()
+)
 
 if not whisper_dirs:
-    emit_fail(f"no whisper-rs-sys-*/out/build directory found under {target_dir}")
+    emit_fail(f"no whisper-rs-sys out/build directory found under {target_dir}")
     sys.exit(2)
 
 REQUIRED_TARGETS = ("ggml-cpu", "ggml-base", "whisper")
@@ -261,6 +253,15 @@ PY
   fi
   run_check "$tmp/good-msbuild" >/dev/null
   run_check "$tmp/good-ninja" >/dev/null
+  local units="$tmp/current/build/whisper-rs-sys"
+  mkdir -p "$units"
+  cp -R "$tmp/good-msbuild/build/whisper-rs-sys-12345" "$units/12345"
+  run_check "$tmp/current" >/dev/null
+  cp -R "$tmp/broken-od/build/whisper-rs-sys-12345" "$units/67890"
+  if run_check "$tmp/current" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL: optimized unit masked an unoptimized unit" >&2
+    exit 1
+  fi
   echo "SELF-TEST PASS: broken UTF-16LE tlogs rejected; optimized MSBuild & Ninja builds verified."
 }
 

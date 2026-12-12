@@ -107,7 +107,11 @@ def scan_dir(scan_root: pathlib.Path):
     found_archives = []
     for root, _dirs, files in os.walk(scan_root):
         root_path = pathlib.Path(root)
-        in_whisper = any(part.startswith("whisper-rs-sys-") for part in root_path.parts)
+        # Cargo 1.100+ puts the unit ID one level below the package name.
+        in_whisper = any(
+            part == "whisper-rs-sys" or part.startswith("whisper-rs-sys-")
+            for part in root_path.parts
+        )
         for fname in files:
             fpath = root_path / fname
             if fname == "CMakeCache.txt" and (in_whisper or root_path == scan_root):
@@ -281,6 +285,15 @@ EOF
   verify_target "$tmp/trap" 1 >/dev/null
   verify_target "$tmp/portable" 0 >/dev/null
   (cd "$tmp" && verify_target "portable" 0 >/dev/null)
+  local units="$tmp/current/release/build/whisper-rs-sys"
+  mkdir -p "$units"
+  cp -R "$tmp/portable/release/build/whisper-rs-sys-222" "$units/222"
+  verify_target "$tmp/current" 0 >/dev/null
+  cp -R "$tmp/trap/build/whisper-rs-sys-111" "$units/111"
+  if verify_target "$tmp/current" 0 >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL: portable unit masked a non-portable unit" >&2
+    exit 1
+  fi
   echo "SELF-TEST PASS: K-21 INS_ENB=ON AVX2 trap caught; explicit --allow-avx2 and portable baseline passed."
 }
 
