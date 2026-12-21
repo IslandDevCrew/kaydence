@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { captionDelay } from "./captionTiming";
 import sample from "./rehearsal.json";
 import type { CapsuleStateSnapshot } from "../types/ipc";
 import { isTauriRuntime } from "../types/ipc";
@@ -43,6 +44,7 @@ export function Draft({ text, view, final = false }: {
     return <span className="ls-quiet">Draft hidden</span>;
   }
   const stride = view === "phrases" ? 4 : 1;
+  const firstVisible = view === "focus" ? Math.max(0, words.length - 5) : 0;
   return (
     <div ref={box} className="ls-draft" data-view={view} data-final={final} aria-live="off" dir="auto">
       {final ? text : !text ? <span className="ls-quiet">Waiting for words…</span> :
@@ -54,11 +56,12 @@ export function Draft({ text, view, final = false }: {
         ) : (
           <>
             {words.map((part, i) => {
-              if (view === "focus" && i < words.length - 5) return null;
+              if (i < firstVisible) return null;
               if (i % stride !== 0) return null;
               const chunk = stride === 1 ? part : words.slice(i, i + stride).join("");
-              return <span key={i + ":" + (stride === 1 ? part.trim() : i)}
-                className="ls-word">{chunk}</span>;
+              const delay = captionDelay(i, prior.length, words.length, stride, firstVisible);
+              return <span key={i} className="ls-word" data-arriving={delay !== undefined}
+                style={delay === undefined ? undefined : { animationDelay: delay + "ms" }}>{chunk}</span>;
             })}
             <i className="ls-caret" aria-hidden="true" />
           </>

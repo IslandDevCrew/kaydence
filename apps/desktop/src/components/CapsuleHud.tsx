@@ -33,7 +33,7 @@ export function CapsuleHud({ capsule: c, view, enabled, pinned, onPin, onKeepRef
     arming: "Opening microphone…",
     listening: showing ? "Listening · draft" : "Listening",
     processing: "Transcribing locally…",
-    delivered: "Inserted",
+    delivered: c.reason?.replace(/^Inserted\./, "Sent.") || "Sent",
     held: "Held for review",
     refused: "Protected field · nothing inserted",
     permission_needed: "Permission needed",
@@ -44,7 +44,7 @@ export function CapsuleHud({ capsule: c, view, enabled, pinned, onPin, onKeepRef
     <header className="kd-capsule-dock" aria-label="Dictation status">
       <div className="ls-status" data-state={c.state}>
         <BrandGlyphMonoV3 size={19} />
-        <strong role="status">{status}</strong>
+        <strong role="status" title={c.state === "delivered" ? "Sent to the app. Check the text in its destination." : undefined}>{status}</strong>
         {c.state === "idle" && hotkeyLabel !== "Check shortcut" && <span>{toggle ? "Press" : "Hold"} {hotkeyLabel}</span>}
         {c.state === "listening" && c.rms != null &&
           <meter min={0} max={1} value={c.rms} aria-label="Microphone level" />}

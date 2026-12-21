@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { UiIcon } from "../components/BrandMark";
+import { AppCleanup } from "../components/AppCleanup";
 import type {
   AppSnapshot,
   HistoryAudioAsset,
@@ -161,7 +162,7 @@ export function HistorySettingsView({
                         ? "Refused · Secure Field"
                         : session.held_reason
                           ? `Held · ${session.held_reason}`
-                          : session.failure ? "Incomplete" : session.injected_method ? `Delivered · ${session.injected_method}` : "Recorded"}
+                          : session.failure ? "Incomplete" : session.injected_method ? `Sent · ${session.injected_method}` : "Recorded"}
                     </span>
                   </div>
 
@@ -225,6 +226,7 @@ export function HistorySettingsView({
         </section>
 
         <div className="kd-col">
+          <AppCleanup sessions={sessions} />
           <section className="kd-card" aria-label="Engine and hotkey configuration">
             <div className="kd-eyebrow" style={{ marginBottom: "8px" }}>
               Local ASR Engine &amp; Hold Key
@@ -310,7 +312,7 @@ export function HistorySettingsView({
             </div>
             <div className="kd-list-row">
               <span>Temporary audio</span>
-              <span className="kd-badge kd-badge-good">{snapshot.settings.privacy.ephemeral_wal_enabled ? "Delete after insertion" : "Retain locally"}</span>
+              <span className="kd-badge kd-badge-good">{snapshot.settings.privacy.ephemeral_wal_enabled ? "Delete after sending" : "Retain locally"}</span>
             </div>
             <div className="kd-list-row">
               <span>Secure-Field Refusal</span>

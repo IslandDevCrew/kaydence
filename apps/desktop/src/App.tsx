@@ -5,7 +5,9 @@ import { NavRail } from "./components/NavRail";
 import { ConductorGateView } from "./views/ConductorGateView";
 import { DoctorView } from "./views/DoctorView";
 import { HistorySettingsView } from "./views/HistorySettingsView";
+import { MicrophoneBar } from "./components/MicrophoneBar";
 import { HomeView } from "./views/HomeView";
+import { useLexiconEditor } from "./components/useLexiconEditor";
 import { LexiconView } from "./views/LexiconView";
 import {
   detectRuntimeOs,
@@ -27,13 +29,11 @@ import {
   recordConductorDecision,
   recoverHeldUtterance,
   removeHistorySession,
-  removePersonalLexicon,
   selectLocalAsrModel,
   subscribeSessionState,
   updateCleanupDial,
   updateHotkeyBinding,
   updateHotkeyMode,
-  upsertPersonalLexicon,
   type AppSnapshot,
   setLivePreview,
   pinListeningView,
@@ -88,6 +88,8 @@ export function App(): JSX.Element {
   const [restore, setRestore] = useState<[number, number] | null>(null);
   const [notice, setNotice] = useState("");
   const lastEvent = useRef(0);
+  const rules = useLexiconEditor(lexicon, setLexicon,
+    snapshot?.settings.privacy.personal_lexicon_enabled === true, setNotice);
 
   async function enable(next: boolean): Promise<boolean> {
     setSwitching(true);
@@ -308,9 +310,15 @@ export function App(): JSX.Element {
         />
 
         {notice && <div role="status" className="ls-notice">{notice} <button className="ls-link" onClick={() => setNotice("")}>Dismiss</button></div>}
+        {!restore && rules.canUndo && <div className="ls-undo" role="status">
+          <span>Lexicon rule saved</span>
+          <button className="ls-link" disabled={rules.editor.busy} onClick={() => void rules.undo()}>Undo</button>
+          <button className="ls-link" onClick={rules.dismiss}>Dismiss</button>
+        </div>}
         {!restore && <main className="kd-content">
           {activeSection === "home" && (
             <HomeView
+              toolbar={<MicrophoneBar capsule={capsule} ready={firstRun.asr_runtime?.adapter_ready === true} />}
               cleanupDial={snapshot.settings.cleanup.default_dial}
               cleanupPending={cleanupPending}
               doctor={doctor}
@@ -320,7 +328,8 @@ export function App(): JSX.Element {
               historySessions={historySessions}
               hotkeyDisplay={hotkeyDisplay}
               toggle={toggle}
-              lexiconCount={lexicon.length}
+              editor={rules.editor}
+              allowTeaching={["idle", "delivered", "held"].includes(capsule.state) && !doctor?.secureInputActive}
               onCycleHotkey={() => void handleCycleHotkey()}
               onCleanupChange={(dial) => void handleCleanupChange(dial)}
               onRecoverHeld={(id, copyOnly) => void handleRecoverHeld(id, copyOnly)}
@@ -333,17 +342,7 @@ export function App(): JSX.Element {
           )}
 
           {activeSection === "lexicon" && (
-            <LexiconView
-              entries={lexicon}
-              onUpsert={async (spoken, replacement, category) => {
-                await upsertPersonalLexicon(spoken, replacement, category);
-                setLexicon(await fetchPersonalLexicon());
-              }}
-              onDelete={async (id) => {
-                await removePersonalLexicon(id);
-                setLexicon(await fetchPersonalLexicon());
-              }}
-            />
+            <LexiconView editor={rules.editor} onDelete={id => void rules.remove(id)} />
           )}
 
           {activeSection === "doctor" && (
@@ -406,7 +405,7 @@ export function App(): JSX.Element {
               onPlayAudio={async (sessionId) => {
                 const asset = await loadHistoryAudio(sessionId);
                 if (!asset) {
-                  setHistoryNote("Ephemeral WAL audio was already unlinked after safe delivery.");
+                  setHistoryNote("Audio is no longer available for this dictation.");
                 } else {
                   setActiveAudio(asset);
                 }

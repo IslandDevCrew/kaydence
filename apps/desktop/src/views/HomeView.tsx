@@ -1,4 +1,6 @@
 import { useState, type ReactNode } from "react";
+import { Modal } from "../components/Modal";
+import { LexiconForm, type RuleEditor } from "../components/LexiconForm";
 import type { CleanupDial, HeldUtteranceDto, HistorySession, NavSection, SystemDoctorReport } from "../types/ipc";
 
 const dials = {
@@ -16,7 +18,9 @@ interface Props {
   historySessions: HistorySession[];
   hotkeyDisplay: string;
   toggle: boolean;
-  lexiconCount: number;
+  editor: RuleEditor;
+  allowTeaching: boolean;
+  toolbar?: ReactNode;
   onCycleHotkey: () => void;
   onCleanupChange: (dial: CleanupDial) => void;
   onRecoverHeld: (id: string, copyOnly: boolean) => void;
@@ -26,11 +30,14 @@ interface Props {
 }
 
 export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shortcutError, heldUtterances,
-  historySessions, hotkeyDisplay, toggle, lexiconCount, onCycleHotkey, onCleanupChange,
+  historySessions, hotkeyDisplay, toggle, editor, allowTeaching, toolbar, onCycleHotkey, onCleanupChange,
   onRecoverHeld, onDiscardHeld, onNavigate, children }: Props): JSX.Element {
   const [copy, setCopy] = useState("");
+  const [teaching, teach] = useState<{ id: string; opener: HTMLButtonElement } | null>(null);
   const latest = historySessions.find(s => s.injected_method && !s.failure && !s.held_reason);
   const text = latest?.clean_text ?? latest?.raw_text;
+  const canTeach = allowTeaching && editor.enabled && Boolean(text);
+  if (teaching && (!canTeach || latest?.id !== teaching.id)) teach(null);
   const checks = [
     ["Speech model", modelReady],
     ["Microphone", doctor?.microphoneGranted],
@@ -50,6 +57,7 @@ export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shor
           <strong>{hotkeyDisplay}</strong><span>Change key</span>
         </button>
       </section>
+      {toolbar}
       {heldUtterances.map(held => (
         <section key={held.id} className="kd-held-drawer" aria-label="Held dictation">
           <div style={{ minWidth: 0, flex: 1 }}>
@@ -73,7 +81,7 @@ export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shor
               ))}
             </div>
             <p>{dials[cleanupDial]}</p>
-            <button className="ls-link" onClick={() => onNavigate("lexicon")}>Personal Lexicon · {lexiconCount} →</button>
+            <button className="ls-link" onClick={() => onNavigate("lexicon")}>Personal Lexicon · {editor.enabled ? editor.entries.length : "Off"} →</button>
           </section>
           <section className="kd-card">
             <div className="ls-top"><span className="kd-eyebrow">{ready ? "Ready" : "Setup checks"}</span>
@@ -89,11 +97,13 @@ export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shor
       </div>
       <section className="ls-latest" aria-label="Recent dictation">
         <div className="ls-top">
-          <span className="kd-eyebrow">Last insertion</span>
+          <span className="kd-eyebrow">Last sent</span>
+          {latest && canTeach && <button className="ls-link" disabled={editor.busy}
+            onClick={event => teach({ id: latest.id, opener: event.currentTarget })}>Teach correction</button>}
           <button className="ls-link" onClick={() => onNavigate("history")}>History →</button>
         </div>
         <div className="ls-top">
-          <span className="kd-truncate">{text || "Your most recent insertion will appear here."}</span>
+          <span className="kd-truncate">{text || "Your last sent dictation will appear here."}</span>
           {text && <button className="ls-link" onClick={async () => {
             try { await navigator.clipboard.writeText(text); setCopy("Copied"); }
             catch { setCopy("Copy unavailable"); }
@@ -101,6 +111,17 @@ export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shor
           }}>{copy || "Copy"}</button>}
         </div>
       </section>
+      {teaching && canTeach && latest?.id === teaching.id && text && <Modal
+        className="kd-dialog-backdrop" labelledBy="teach-heading" opener={teaching.opener}
+        onDismiss={() => { if (!editor.busy) teach(null); }}>
+        <section className="kd-dialog-panel">
+          <div className="ls-top">
+            <strong id="teach-heading">Teach a correction</strong>
+            <button className="ls-link" disabled={editor.busy} onClick={() => teach(null)}>Cancel</button>
+          </div>
+          <LexiconForm editor={editor} transcript={text} onFinish={() => teach(null)} />
+        </section>
+      </Modal>}
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { APP_VERSION } from "../version";
+import { findRule } from "../components/lexiconFormState";
 
 export function isTauriRuntime(): boolean {
   return isTauri();
@@ -170,6 +171,7 @@ export interface AppSnapshot {
     privacy: {
       history_retention_days: number;
       ephemeral_wal_enabled: boolean;
+      personal_lexicon_enabled: boolean;
       local_context_enabled: boolean;
       local_ocr_enabled: boolean;
     };
@@ -300,6 +302,7 @@ let previewSnapshotState: AppSnapshot = {
     privacy: {
       history_retention_days: 30,
       ephemeral_wal_enabled: true,
+      personal_lexicon_enabled: true,
       local_context_enabled: false,
       local_ocr_enabled: false,
     },
@@ -657,11 +660,12 @@ export async function discardHeldUtterance(id: string): Promise<void> {
   await invoke<void>("discard_held_utterance", { id });
 }
 
-export async function fetchPersonalLexicon(): Promise<LexiconEntryDto[]> {
+export async function fetchPersonalLexicon(strict = false): Promise<LexiconEntryDto[]> {
   if (!isTauri()) return structuredClone(previewLexicon);
   try {
     return await invoke<LexiconEntryDto[]>("list_personal_lexicon");
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return [];
   }
 }
@@ -672,10 +676,9 @@ export async function upsertPersonalLexicon(
   category: string | null,
 ): Promise<LexiconEntryDto> {
   if (!isTauri()) {
-    const existing = previewLexicon.find(
-      (item) => item.spoken.toLowerCase() === spoken.trim().toLowerCase(),
-    );
+    const existing = findRule(previewLexicon, spoken);
     if (existing) {
+      existing.spoken = spoken.trim();
       existing.replacement = replacement.trim();
       existing.category = category;
       existing.updatedAt = "Just now";
