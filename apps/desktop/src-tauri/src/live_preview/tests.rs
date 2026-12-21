@@ -138,13 +138,22 @@ fn replay(
 #[test]
 fn verifies_focus_after_decode_and_never_publishes_a_final() {
     let mut decoder = EngineStack::new(vec![Box::new(Scripted)]);
-    let samples = &[0.03; 8000];
+    let samples = &crate::audio::vad::test_voiced_samples(8000, 0.03);
     assert!(replay(&mut decoder, &[samples], 1).is_empty());
     let drafts = replay(&mut decoder, &[samples], 2);
     assert_eq!(drafts[0].text.as_deref(), Some("draft"));
     let silence = replay(&mut decoder, &[&[0.; 8000]], 1);
     assert_eq!(silence[0].rms, Some(0.0));
     assert!(silence[0].text.is_none());
+}
+
+#[test]
+fn loud_uncertain_signal_shows_level_without_a_draft() {
+    let mut decoder = EngineStack::new(vec![Box::new(Scripted)]);
+    let frames = replay(&mut decoder, &[&[0.1; 8_000]], 1);
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].rms.unwrap() > 0.09);
+    assert!(frames[0].text.is_none());
 }
 
 #[test]

@@ -2,16 +2,13 @@
 //! non-sensitive test fixtures. Never starts a microphone, UI or injector.
 //! Usage: speech_eval <model-id> <weights> <sha256> <cpu|gpu> <16k-mono.s16le>...
 use kaydence_lib::{
-    audio::{
-        vad::{EnergyVad, SpeechGateConfig},
-        wal, CaptureSessionSummary,
-    },
+    audio::{wal, CaptureSessionSummary},
     engine::{
         local_asr_stack, AsrEngine, AsrError, AsrRequest, AsrTranscript, EngineLane, EngineStack,
         LocalAsrAdapterSpec, LocalAsrAdapterState,
     },
-    events::{CleanupDial, SessionEvent, SessionId},
-    pipeline::{committed_text, TranscriptionPipeline},
+    events::{CleanupDial, SessionEvent, SessionId, Stage},
+    pipeline::{committed_text, dictation_pipeline},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -100,9 +97,7 @@ fn main() -> Result<()> {
     }
     let warmup_ms = warm.elapsed().as_secs_f64() * 1000.;
     let pinned = EngineStack::new(vec![Box::new(Pinned(stack, lane))]);
-    let mut pipeline =
-        TranscriptionPipeline::new(EnergyVad::new(0.01), SpeechGateConfig::default(), pinned)
-            .with_cleanup_dial(CleanupDial::Raw);
+    let mut pipeline = dictation_pipeline(pinned).with_cleanup_dial(CleanupDial::Raw);
     for arg in args {
         let path = Path::new(&arg);
         let scratch = Scratch(env::temp_dir().join(format!("speech-eval-{}", Ulid::new())));
@@ -116,6 +111,18 @@ fn main() -> Result<()> {
             .iter()
             .filter(|e| matches!(e, SessionEvent::Failed { .. }))
             .count();
+        let vad_failures = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    SessionEvent::Failed {
+                        stage: Stage::Vad,
+                        ..
+                    }
+                )
+            })
+            .count();
         let passes = events
             .iter()
             .filter(|e| matches!(e, SessionEvent::RawFinal { .. }))
@@ -124,7 +131,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::json!({"clip": path.file_stem().and_then(|v| v.to_str()), "samples":summary.samples_written,
             "lane": format!("{lane:?}"), "warmupMs":warmup_ms, "decodeUs":decode_us,
-            "text":text, "rawFinals":passes, "failures":failures })
+            "text":text, "rawFinals":passes, "failures":failures, "vadFailures":vad_failures })
         );
     }
     Ok(())

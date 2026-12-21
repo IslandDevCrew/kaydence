@@ -53,6 +53,14 @@ impl SpeechGateConfig {
 }
 
 pub trait VadDetector {
+    /// Called once on persisted PCM, never from the real-time input callback.
+    fn prepare_capture(&mut self, _samples: &[f32]) {}
+
+    /// Frame detectors can add corroboration across an entire recognition pass.
+    fn accepts_pass(&self, _samples: &[f32]) -> bool {
+        true
+    }
+
     fn is_speech(&mut self, frame: &[f32]) -> bool;
 }
 
@@ -60,6 +68,14 @@ impl<T> VadDetector for &mut T
 where
     T: VadDetector + ?Sized,
 {
+    fn prepare_capture(&mut self, samples: &[f32]) {
+        (**self).prepare_capture(samples);
+    }
+
+    fn accepts_pass(&self, samples: &[f32]) -> bool {
+        (**self).accepts_pass(samples)
+    }
+
     fn is_speech(&mut self, frame: &[f32]) -> bool {
         (**self).is_speech(frame)
     }
@@ -85,6 +101,115 @@ impl VadDetector for EnergyVad {
         let energy = frame.iter().map(|sample| sample * sample).sum::<f32>();
         let rms = (energy / frame.len() as f32).sqrt();
         rms >= self.threshold_rms
+    }
+}
+
+/// Conservative, model-free screening for 16 kHz mono PCM. This is evidence
+/// of changing voiced sound, not speaker identification or a confidence score.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum SpeechPresence {
+    Silence,
+    Uncertain,
+    Speech,
+}
+
+const QUIET_RMS: f32 = 0.0004;
+
+/// Keep the existing frame gate for trimming, adapting only for quiet inputs.
+/// A loud frame alone can never authorize a transcription.
+pub struct DictationVad(EnergyVad);
+
+impl Default for DictationVad {
+    fn default() -> Self {
+        Self(EnergyVad::new(0.01))
+    }
+}
+
+impl VadDetector for DictationVad {
+    fn prepare_capture(&mut self, samples: &[f32]) {
+        let peak_rms = samples
+            .chunks(DEFAULT_FRAME_SAMPLES)
+            .map(|frame| (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt())
+            .fold(0.0, f32::max);
+        self.0 = EnergyVad::new((peak_rms / 8.0).clamp(QUIET_RMS, 0.01));
+    }
+
+    fn accepts_pass(&self, samples: &[f32]) -> bool {
+        speech_presence(samples) == SpeechPresence::Speech
+    }
+
+    fn is_speech(&mut self, frame: &[f32]) -> bool {
+        self.0.is_speech(frame)
+    }
+}
+
+struct VoicedFrame {
+    rms: f32,
+    corr_1ms: f32,
+    corr_2ms: f32,
+}
+
+fn voiced_frame(frame: &[f32]) -> Option<VoicedFrame> {
+    // Average to 4 kHz before computing periodicity. Fixed stack workspace.
+    let mut signal = [0.0; DEFAULT_FRAME_SAMPLES / 4];
+    for (out, group) in signal.iter_mut().zip(frame.chunks_exact(4)) {
+        *out = group.iter().sum::<f32>() * 0.25;
+    }
+    let mean = signal.iter().sum::<f32>() / signal.len() as f32;
+    for s in &mut signal {
+        *s -= mean;
+    }
+    let rms = (signal.iter().map(|s| s * s).sum::<f32>() / signal.len() as f32).sqrt();
+    if rms < QUIET_RMS {
+        return None;
+    }
+    // Normalize the overlapping windows by both energies, so that a single
+    // spike does not look like a convincing period against a quiet background.
+    let correlation = |lag: usize| {
+        let mut cross = 0.0;
+        let mut power = 0.0;
+        for (&a, &b) in signal.iter().zip(&signal[lag..]) {
+            cross += a * b;
+            power += a * a + b * b;
+        }
+        2.0 * cross / power
+    };
+    // Reject broadband hiss cheaply, then look for cycles around 69–444 Hz.
+    if correlation(1) < 0.23 || !(9..=58).any(|lag| correlation(lag) > 0.60) {
+        return None;
+    }
+    Some(VoicedFrame {
+        rms,
+        corr_1ms: correlation(4),
+        corr_2ms: correlation(8),
+    })
+}
+
+/// Require two voiced 32 ms frames within 160 ms of each other, changing
+/// both in level and waveform shape. Stationary fan tones can be strongly
+/// periodic. Preserve uncertain input for recovery instead of guessing.
+pub fn speech_presence(samples: &[f32]) -> SpeechPresence {
+    let mut last: Option<(usize, VoicedFrame)> = None;
+    for (index, frame) in samples.chunks_exact(DEFAULT_FRAME_SAMPLES).enumerate() {
+        let Some(current) = voiced_frame(frame) else {
+            continue;
+        };
+        if let Some((previous_index, previous)) = last {
+            let change = (previous.corr_1ms - current.corr_1ms).abs()
+                + (previous.corr_2ms - current.corr_2ms).abs();
+            if index - previous_index <= 5
+                && change > 0.18
+                && previous.rms.max(current.rms) > 1.18 * previous.rms.min(current.rms)
+            {
+                return SpeechPresence::Speech;
+            }
+        }
+        last = Some((index, current));
+    }
+    if samples.iter().all(|&s| s == 0.0) {
+        SpeechPresence::Silence
+    } else {
+        SpeechPresence::Uncertain
     }
 }
 
@@ -239,7 +364,10 @@ where
             let mut segments = Vec::new();
             self.process_frame(&frame, is_speech, &mut segments);
             self.next_frame_start_sample += frame.len() as u64;
-            debug_assert!(segments.is_empty());
+            // A short final frame may cross the end-of-speech threshold.
+            if let Some(completed) = segments.pop() {
+                return Some(completed);
+            }
         }
 
         self.pending_silence.clear();
@@ -312,8 +440,55 @@ fn samples_for_ms(sample_rate: u32, ms: u32) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn test_voiced_samples(length: usize, amplitude: f32) -> Vec<f32> {
+    // Two distinct periodic sounds, for testing the gate without ASR weights.
+    (0..length)
+        .map(|i| {
+            let (hz, level) = if i < 2 * DEFAULT_FRAME_SAMPLES {
+                (125.0, amplitude)
+            } else {
+                (250.0, amplitude / 2.0)
+            };
+            level * (std::f32::consts::TAU * hz * i as f32 / wal::SAMPLE_RATE as f32).sin()
+        })
+        .collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_presence_rejects_silence_dc_clicks_hiss_and_fan_tones() {
+        use SpeechPresence::{Silence, Uncertain};
+        assert_eq!(speech_presence(&[]), Silence);
+        let mut samples = vec![0.0; 16_000];
+        assert_eq!(speech_presence(&samples), Silence);
+        samples[42] = 0.8;
+        assert_eq!(speech_presence(&samples), Uncertain);
+        samples.fill(0.08);
+        assert_eq!(speech_presence(&samples), Uncertain);
+        let mut seed = 7331_u32;
+        for sample in &mut samples {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *sample = seed as i32 as f32 / i32::MAX as f32 * 0.08;
+        }
+        assert_eq!(speech_presence(&samples), Uncertain);
+        for hz in [60.0, 120.0, 195.0, 400.0, 880.0] {
+            for (i, sample) in samples.iter_mut().enumerate() {
+                *sample = 0.12 * (std::f32::consts::TAU * hz * i as f32 / 16_000.0).sin();
+            }
+            assert_eq!(speech_presence(&samples), Uncertain);
+        }
+    }
+
+    #[test]
+    fn speech_presence_accepts_quiet_short_modulated_voicing() {
+        for level in [0.15, 0.003] {
+            let samples = test_voiced_samples(4_800, level);
+            assert_eq!(speech_presence(&samples), SpeechPresence::Speech);
+        }
+    }
 
     fn test_config() -> SpeechGateConfig {
         SpeechGateConfig {

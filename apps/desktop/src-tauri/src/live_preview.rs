@@ -4,7 +4,7 @@
 
 use crate::{
     audio::{
-        vad::{EnergyVad, VadDetector, DEFAULT_FRAME_SAMPLES},
+        vad::{speech_presence, SpeechPresence},
         wal,
     },
     engine::{self, AsrRequest, EngineLane, LocalAsrAdapterSpec, LocalAsrAdapterState},
@@ -221,13 +221,14 @@ fn run(
             let recent = &samples[samples.len() - fresh..];
             let energy = recent.iter().map(|s| s * s).sum::<f32>();
             draft.rms = Some((energy / fresh as f32).sqrt());
-            let mut vad = EnergyVad::new(0.01);
             if samples.len() >= wal::SAMPLE_RATE as usize / 3 {
                 seen = total;
-                if recent
-                    .chunks(DEFAULT_FRAME_SAMPLES)
-                    .any(|f| vad.is_speech(f))
-                {
+                // Include a short overlap for syllables crossing reads. Old
+                // speech in the ten-second context cannot qualify new noise.
+                let start = samples
+                    .len()
+                    .saturating_sub(fresh + wal::SAMPLE_RATE as usize / 4);
+                if energy > 0.0 && speech_presence(&samples[start..]) == SpeechPresence::Speech {
                     let request = AsrRequest::new(
                         job.id,
                         wal::SAMPLE_RATE,
