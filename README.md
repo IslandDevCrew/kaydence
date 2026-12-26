@@ -1,22 +1,58 @@
 # Kaydence (working title — domain: kaydence.io)
 
-Local-first, cross-platform AI dictation for macOS, Windows, and Linux.
-One hotkey → speak → clean text in any app. Private by architecture.
-Plus **Whisper-Ahead**: local predictive completion that stays off the line
-you're speaking on.
+Kaydence transcribes speech locally on macOS, Windows and Linux. Press your
+dictation shortcut, speak and release to send the final words to a text
+field. Toggle mode uses a second press to finish. If the destination changes,
+check Kaydence for held text before trying again.
 
-**Speak anywhere. Ship clean text. Never leak, never lose, never lag.**
+**Desktop pilot.** The app can run Whisper offline with a verified model.
+Live drafts are optional. Predictive completion remains a separate proposal.
 
-## Start here
-- New (human or agent)? Read `AGENTS.md` (the constitution), then `docs/PRD.md`.
-- Building? The whole project is driven by one command: **`/kickoff`** (Claude
-  Code) — see `prompts/KICKOFF.md` and `prompts/BUILD-LOOP.md`.
-- Bootstrapping the toolchain? `SCAFFOLD.md`.
-- Why decisions were made? `docs/decisions/` (ADR-0001 … 0008).
+## Try your first sentence
+
+1. Open a desktop build with Whisper enabled. In **Dictate** choose **Whisper
+   Base · English**, then **Import local model**. Select `ggml-base.en-q5_1.bin`
+   from a trusted copy or use the [pinned model file](https://huggingface.co/ggerganov/whisper.cpp/resolve/c521a4b02f422512d734391fdf08bb08c0862f68/ggml-base.en-q5_1.bin).
+   Kaydence checks the [registry checksum](models/registry.json) and starts
+   the engine. In-app downloads require a build with `model-download`.
+2. Use the system input or choose a microphone under **Input**. This choice
+   applies to practice and dictation until you quit Kaydence. If the device
+   disconnects, reconnect it or choose another input. On Linux, only
+   named ALSA hardware is offered separately. Choose **System default**
+   for routes managed by PulseAudio or PipeWire.
+   Select **Try mic**, say “Send the notes on Friday,” then select **Finish**.
+   Practice uses a temporary recording and ends after 30 seconds. It leaves
+   the text out of history and other apps. **Cancel** ends the practice early.
+3. Open **System Doctor** and check the microphone and shortcut. Return to
+   **Dictate**, focus a blank note in a text editor and try the displayed
+   shortcut. Check that the sentence arrives once. With recording paused,
+   the input stays open and Kaydence discards the paused audio.
+
+| Desktop | What to check |
+| --- | --- |
+| macOS | Check Microphone and Accessibility for this copy of Kaydence. If the preferred shortcut is unavailable, use the registered shortcut shown in the app. |
+| Windows | Use a regular text editor in the same Windows session. “Sent this session” records an observed insertion. Other applications can behave differently. |
+| Linux | On Omarchy with Hyprland, review the [example bindings](apps/desktop/linux/omarchy/kaydence-bindings.lua) for hold and toggle. With the app running, `kaydence-ctl record status` should report `idle` before a test. Other desktops need their own shortcut and insertion checks. |
+
+## Choose what you see
+
+Use the sample in **Listening view** to try the five styles. **Words** fades
+in new text, **Phrases** groups it, **Focus** shows the latest five words
+and **Split** separates repeated words from the changing ending. **Compact**
+shows an indicator and hides the words.
+
+For a live preview, choose a text style with Whisper Base and turn on
+**Live drafts · this window**. Drafts can change as you speak. Only the
+final pass can insert text. [ADR-0028](docs/decisions/0028-local-dictation-preview.md)
+describes how the preview is isolated from delivery.
+
+## Development
+- Read the [project rules](AGENTS.md) and [product requirements](docs/PRD.md).
+- See [the toolchain](SCAFFOLD.md) and [architecture decisions](docs/decisions/).
+- The [kickoff](prompts/KICKOFF.md) and [build loop](prompts/BUILD-LOOP.md)
+  describe the development workflow.
 
 ## Privacy, plainly
-Kaydence is local-first by design, not by slogan.
-
 - **No telemetry.** There is no analytics beacon, product-usage feed, or hidden
   crash uploader in the app.
 - **No account.** Core dictation does not require signup, login, sync, or a
@@ -27,9 +63,12 @@ Kaydence is local-first by design, not by slogan.
 - **No default network egress.** Model downloads, BYOK ASR/cleanup, update
   checks, and Relay/Harbor-style services must be explicit, user-enabled paths
   with reviewed endpoints. The source gate is `bash scripts/audit-network.sh --check`.
-- **Your history is on your machine.** Audio, raw transcript, cleaned transcript,
-  and exports live under the OS app-data directory until retention, delete, or
-  purge removes them.
+- **Your history is on your machine.** By default, Kaydence removes the working
+  audio file after confirmed delivery. Held or failed sessions can retain audio
+  for recovery. Text history has its own retention setting. If a protected field
+  stops delivery and a temporary recovery choice appears, use **Keep held**
+  within 15 seconds to keep the text in memory for this session. Discard
+  clears it. Quitting ends temporary recovery.
 - **Context is memory-only.** Optional local context reading and local OCR are
   off by default, blocked for secure fields, never written to disk, and never
   transmitted (ADR-0006).
@@ -37,9 +76,7 @@ Kaydence is local-first by design, not by slogan.
 The release privacy gate is `bash scripts/check-privacy-posture.sh --check`.
 
 ## Status
-P0 scaffolding is in place and P1 is active. The desktop app now has the Tauri
-shell, typed Rust event/settings contracts, write-ahead audio persistence,
-local history, hotkey runtime wiring, model readiness surfaces, and the locked
-visual system. It is not a complete daily-driver dictation app yet: real ASR
-adapters, full OS injection proof, first-run completion, and latency evidence
-remain phase gates.
+P1 is active. Offline replay tests exercise the recognizer. Platform
+qualification also requires a real microphone, shortcut, focus change and
+delivery check on each supported desktop. Use disposable, non-sensitive
+text and [the injection checklist](tests/inject_matrix.md) for that work.

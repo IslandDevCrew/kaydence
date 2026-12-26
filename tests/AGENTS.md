@@ -24,7 +24,9 @@ boundaries.
   It never invokes commands, edits text or records the screen. This uses
   synthetic markers and no recordings. It provides no live desktop, compositor,
   microphone, injection or ASR evidence.
-- `inject_matrix.md` — the per-app manual/automated checklist (see inject/).
+- `inject_matrix.md` — manual delivery checks with disposable data and a
+  script-free local receiving page in `delivery.html`. The fixture is never
+  packaged into Kaydence. It does not collect results or grant permissions.
 - `corpus/` — golden audio + expected outputs powering the ≥95% zero-edit
   metric; grow it with every real-world miss (a user-reported transcription
   bug is not fixed until its clip is in the corpus).
