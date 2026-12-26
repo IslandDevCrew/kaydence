@@ -88,8 +88,33 @@ if not whisper_dirs:
     sys.exit(2)
 
 REQUIRED_TARGETS = ("ggml-cpu", "ggml-base", "whisper")
-OPT_RE = re.compile(r"(?:^|[\s\"])([/-]O(?:2|x))(?=$|[\s\"])")
-OD_RE = re.compile(r"(?:^|[\s\"])([/-]Od)(?=$|[\s\"])")
+def effective_o2(flags: str) -> bool:
+    tokens = [tok[1:] for tok in re.split(r'[\s"]+', flags)
+              if re.fullmatch(r'[/-]O[2x1dst]', tok)]
+    return bool(tokens) and "Od" not in tokens and tokens[-1] in ("O2", "Ox")
+
+
+def ninja_objects(text: str):
+    # CMake's link statements also mention the objects as inputs. Inspect
+    # only a .obj output and its indented bindings, once per source file.
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.startswith("build ") or ".obj:" not in line:
+            continue
+        output = line[6:].split(".obj:", 1)[0]
+        parts = re.split(r"[/\\]", output)
+        targets = [t for t in REQUIRED_TARGETS if f"{t}.dir" in parts]
+        if not targets:
+            continue
+        flags = []
+        j = i + 1
+        while j < len(lines) and lines[j].startswith((" ", "\t")):
+            if lines[j].lstrip().startswith("FLAGS ="):
+                flags.append(lines[j].split("=", 1)[1])
+            j += 1
+        for target in targets:
+            yield target, output, flags
+
 
 def decode_text(path: pathlib.Path) -> str:
     raw = path.read_bytes()
@@ -108,7 +133,7 @@ for wdir in whisper_dirs:
     tlogs = []
     for root, _dirs, files in os.walk(wdir):
         for fname in files:
-            if fname.startswith("CL.command.") and fname.endswith(".tlog"):
+            if fname.lower().startswith("cl.command.") and fname.lower().endswith(".tlog"):
                 tlogs.append(pathlib.Path(root) / fname)
     tlogs.sort()
     ninja_file = wdir / "build.ninja"
@@ -116,15 +141,13 @@ for wdir in whisper_dirs:
     if tlogs:
         per_target = {t: [] for t in REQUIRED_TARGETS}
         for tlog in tlogs:
-            parts_lower = [p.lower() for p in tlog.parts]
+            parts_lower = [p.lower() for p in tlog.relative_to(wdir).parts]
             # Only inspect Release / RelWithDebInfo command logs if config dirs exist.
             if any(cfg in parts_lower for cfg in ("debug",)):
                 continue
             text = decode_text(tlog)
-            joined_path = "/".join(tlog.parts).lower()
             for req in REQUIRED_TARGETS:
-                # Match `<req>.dir` in path (e.g. `ggml-cpu.dir/Release/CL.command.1.tlog`)
-                if f"{req}.dir" in joined_path:
+                if f"{req}.dir" in parts_lower or f"{req}.tlog" in parts_lower:
                     for line in text.splitlines():
                         s = line.strip()
                         if s and not s.startswith("^"):
@@ -138,18 +161,8 @@ for wdir in whisper_dirs:
         dir_failed = False
         for req, cmds in per_target.items():
             for tlog, cmd in cmds:
-                # In MSVC cl.exe, the LAST /O flag wins, and /Od must never appear after /O2
-                # (or standalone without /O2). For clean release builds we forbid /Od altogether
-                # unless overridden later, and require /O2 or /Ox as the effective flag.
-                tokens = re.findall(r"(?:^|(?<=[\s\"]))[/-]O(?:2|x|d|1|s|t)(?=$|[\s\"])", cmd)
-                opt_Switches = [tok for tok in tokens if tok.upper() in ("/O2", "-O2", "/OX", "-OX", "/OD", "-OD")]
-                if not opt_Switches:
-                    errors.append(f"{tlog} ({req}): NO optimization switch (/O2 or /Ox) on cl.exe command line: {cmd[:180]}")
-                    dir_failed = True
-                    break
-                effective = opt_Switches[-1].upper()
-                if effective in ("/OD", "-OD") or OD_RE.search(cmd):
-                    errors.append(f"{tlog} ({req}): unoptimized /Od detected (switches={opt_Switches}): {cmd[:180]}")
+                if not effective_o2(cmd):
+                    errors.append(f"{tlog} ({req}): missing or overridden /O2 or /Ox: {cmd[:180]}")
                     dir_failed = True
                     break
         if not dir_failed:
@@ -157,31 +170,19 @@ for wdir in whisper_dirs:
             overall_ok = True
 
     elif ninja_file.is_file():
-        text = decode_text(ninja_file)
+        counts = dict.fromkeys(REQUIRED_TARGETS, 0)
         dir_failed = False
-        for req in REQUIRED_TARGETS:
-            # Find build lines compiling objects for this target
-            pattern = re.compile(rf"^build [^\n]*{re.escape(req)}\.dir[^\n]*:(?:.*\n)+?(?=\nbuild |\Z)", re.MULTILINE)
-            blocks = pattern.findall(text)
-            if not blocks:
+        for req, obj, flags in ninja_objects(decode_text(ninja_file)):
+            counts[req] += 1
+            if len(flags) != 1 or not effective_o2(flags[0]):
+                errors.append(f"{ninja_file}: {obj}.obj missing or unoptimized FLAGS: {str(flags)[:180]}")
+                dir_failed = True
+        for req, count in counts.items():
+            if not count:
                 errors.append(f"{ninja_file}: no compile blocks found for target '{req}'")
                 dir_failed = True
-                continue
-            flag_lines = [
-                ln for blk in blocks for ln in blk.splitlines()
-                if ln.strip().startswith("FLAGS =")
-            ]
-            if not flag_lines:
-                errors.append(f"{ninja_file} ({req}): no FLAGS = lines found")
-                dir_failed = True
-                continue
-            for fl in flag_lines:
-                if not OPT_RE.search(fl) or OD_RE.search(fl):
-                    errors.append(f"{ninja_file} ({req}): missing /O2|-O2 or contains /Od in '{fl.strip()}'")
-                    dir_failed = True
-                    break
         if not dir_failed:
-            print(f"PASS (Ninja): {ninja_file} verified /O2|-O2 across {list(REQUIRED_TARGETS)}")
+            print(f"PASS (Ninja): {ninja_file} verified /O2 or /Ox on all objects {counts}")
             overall_ok = True
     else:
         errors.append(f"{wdir}: neither CL.command.*.tlog nor build.ninja found")
@@ -215,12 +216,12 @@ def write_utf16le_tlog(base: pathlib.Path, flags: str) -> None:
     for sub, name in [
         ("ggml/src/ggml-cpu.dir/Release", "ggml-cpu.c"),
         ("ggml/src/ggml-base.dir/Release", "ggml.c"),
-        ("src/whisper.dir/Release", "whisper.cpp"),
+        ("src/Release/whisper.tlog", "whisper.cpp"),
     ]:
         d = base / "build/whisper-rs-sys-12345/out/build" / sub
         d.mkdir(parents=True, exist_ok=True)
         content = f"^C:\\src\\{name}\r\n/c /nologo {flags} C:\\src\\{name}\r\n"
-        (d / "CL.command.1.tlog").write_bytes(b"\xff\xfe" + content.encode("utf-16-le"))
+        (d / ("cl.command.1.tlog" if name == "whisper.cpp" else "CL.command.1.tlog")).write_bytes(b"\xff\xfe" + content.encode("utf-16-le"))
 
 # Case 1: Broken cmake-0.1.58 default (no /O2) -> MUST FAIL
 write_utf16le_tlog(root / "broken-no-o2", "/MD -Brepro -W0 /arch:AVX2")
@@ -240,17 +241,30 @@ for name in ("ggml-cpu", "ggml-base", "whisper"):
         f"build CMakeFiles/{name}.dir/{name}.cpp.obj: CXX_COMPILER__{name}_Release {name}.cpp\n"
         f"  FLAGS = /nologo /MD /O2 /Ob2 /DNDEBUG /utf-8 /EHsc\n"
     )
-(ninja_dir / "build.ninja").write_text("\n".join(ninja_lines), encoding="utf-8")
+link = "build whisper.lib: CXX_STATIC_LIBRARY_LINKER CMakeFiles/whisper.dir/whisper.cpp.obj\n  FLAGS = /O2\n"
+extra = "build src/CMakeFiles/whisper.dir/more.cpp.obj: CXX_COMPILER more.cpp\n"
+base = "\n# CMake generated object rules\n\n".join(ninja_lines)
+(ninja_dir / "build.ninja").write_text(base + "\n" + extra + "  FLAGS = -Ox\n" + link, encoding="utf-8")
+for name, content in {
+    "broken-no-flags": base + extra + link,
+    "broken-override": base + extra + "  FLAGS = /O2 /O1\n" + link,
+    "broken-duplicate": base + extra + "  FLAGS = /O2\n  FLAGS = /Od\n" + link,
+    "broken-link-only": base.replace("whisper.dir", "notwhisper.dir") + link,
+    "broken-hidden": base + extra + "  FLAGS = /Od /O2\n" + link,
+}.items():
+    d = root / name / "build/whisper-rs-sys/other/out/build"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "build.ninja").write_text(content, encoding="utf-8")
+write_utf16le_tlog(root / "broken-msbuild-override", "/O2 /O1")
 PY
 
-  if run_check "$tmp/broken-no-o2" >/dev/null 2>&1; then
-    echo "SELF-TEST FAIL: broken-no-o2 unexpectedly passed" >&2
-    exit 1
-  fi
-  if run_check "$tmp/broken-od" >/dev/null 2>&1; then
-    echo "SELF-TEST FAIL: broken-od unexpectedly passed" >&2
-    exit 1
-  fi
+  local bad
+  for bad in "$tmp"/broken-*; do
+    if run_check "$bad" >/dev/null 2>&1; then
+      echo "SELF-TEST FAIL: $bad unexpectedly passed" >&2
+      exit 1
+    fi
+  done
   run_check "$tmp/good-msbuild" >/dev/null
   run_check "$tmp/good-ninja" >/dev/null
   local units="$tmp/current/build/whisper-rs-sys"

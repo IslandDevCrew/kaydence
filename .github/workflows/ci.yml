@@ -301,6 +301,8 @@ jobs:
           GGML_AVX512_VBMI: "OFF"
           GGML_AVX512_VNNI: "OFF"
           GGML_AVX512_BF16: "OFF"
+          # Ninja exposes every MSVC object rule before Cargo can race a partial tlog.
+          CMAKE_GENERATOR: Ninja
           CMAKE_C_FLAGS_RELEASE: "/nologo /MD /O2 /Ob2 /DNDEBUG /Brepro /W0"
           CMAKE_CXX_FLAGS_RELEASE: "/nologo /MD /O2 /Ob2 /DNDEBUG /utf-8 /EHsc /Brepro /W0"
         run: |

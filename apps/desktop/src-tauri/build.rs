@@ -92,21 +92,22 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
         &|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("CL.command.") && n.ends_with(".tlog"))
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|n| n.starts_with("cl.command.") && n.ends_with(".tlog"))
         },
         &mut tlogs,
     );
 
     if !tlogs.is_empty() {
         for req in REQUIRED_TARGETS {
-            let needle = format!("{req}.dir");
+            let dir = format!("{req}.dir");
+            let log = format!("{req}.tlog");
             let mut saw_cmd = false;
             for tlog in &tlogs {
-                let path_lower = tlog.to_string_lossy().to_ascii_lowercase();
-                if path_lower.contains("/debug/") || path_lower.contains("\\debug\\") {
-                    continue;
-                }
-                if !path_lower.contains(&needle) {
+                let mut parts = tlog.strip_prefix(wdir).unwrap_or(tlog).iter();
+                if parts.clone().any(|p| p.eq_ignore_ascii_case("debug"))
+                    || !parts.any(|p| p.eq_ignore_ascii_case(&dir) || p.eq_ignore_ascii_case(&log))
+                {
                     continue;
                 }
                 let Ok(bytes) = fs::read(tlog) else {
@@ -129,8 +130,9 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
             }
             if !saw_cmd {
                 return Err(format!(
-                    "Issue #59 guard: missing Release CL.command tlog entries for '{req}' under {}",
-                    wdir.display()
+                    "Issue #59 guard: missing Release CL.command tlog entries for '{req}' under {} (found {:?})",
+                    wdir.display(),
+                    tlogs.iter().filter_map(|p| p.strip_prefix(wdir).ok()).take(8).collect::<Vec<_>>()
                 ));
             }
         }
@@ -139,31 +141,45 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
 
     let ninja = wdir.join("build.ninja");
     if ninja.is_file() {
-        let Ok(bytes) = fs::read(&ninja) else {
-            return Ok(false);
-        };
+        let bytes = fs::read(&ninja)
+            .map_err(|err| format!("Issue #59 guard: cannot read {}: {err}", ninja.display()))?;
         let text = decode_tlog_or_utf8(&bytes);
         for req in REQUIRED_TARGETS {
             let marker = format!("{req}.dir");
-            let mut saw_flags = false;
-            let mut in_target = false;
-            for line in text.lines() {
-                if line.starts_with("build ") {
-                    in_target = line.contains(&marker);
-                } else if in_target && line.trim_start().starts_with("FLAGS =") {
-                    saw_flags = true;
-                    if !has_effective_o2_or_ox(line) {
-                        return Err(format!(
-                            "Issue #59 guard: {} target '{req}' lacks /O2|-O2: {}",
-                            ninja.display(),
-                            line.trim()
-                        ));
+            let mut objects = 0;
+            let mut lines = text.lines().peekable();
+            while let Some(line) = lines.next() {
+                // Only the output matters. A library link lists objects as inputs.
+                let Some((output, _)) = line
+                    .strip_prefix("build ")
+                    .and_then(|s| s.split_once(".obj:"))
+                else {
+                    continue;
+                };
+                if !output.split(['/', '\\']).any(|part| part == marker) {
+                    continue;
+                }
+                objects += 1;
+                let mut flags = None;
+                while let Some(binding) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
+                    if let Some(value) = binding.trim_start().strip_prefix("FLAGS =") {
+                        if flags.replace(value).is_some() {
+                            return Err(format!(
+                                "Issue #59 guard: duplicate FLAGS for {output}.obj"
+                            ));
+                        }
                     }
                 }
+                if !flags.is_some_and(has_effective_o2_or_ox) {
+                    return Err(format!(
+                        "Issue #59 guard: {} missing or unoptimized FLAGS for {output}.obj: {flags:?}",
+                        ninja.display()
+                    ));
+                }
             }
-            if !saw_flags {
+            if objects == 0 {
                 return Err(format!(
-                    "Issue #59 guard: {} had no FLAGS lines for '{req}'",
+                    "Issue #59 guard: {} had no compiled objects for '{req}'",
                     ninja.display()
                 ));
             }
