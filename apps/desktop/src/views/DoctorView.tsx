@@ -116,7 +116,7 @@ export function DoctorView({
           <div>
             <strong>Microphone</strong>
             <p>{doctor?.microphoneGranted ? "Input was detected during this session."
-              : "Choose Try mic on Home and say a short sentence."}</p>
+              : "Open Dictate, select Try mic and say a short sentence."}</p>
           </div>
           {doctor?.microphoneGranted ? <span className="kd-badge kd-badge-good">Input detected</span>
             : <button className="kd-btn" disabled={!native} onClick={openMic}>

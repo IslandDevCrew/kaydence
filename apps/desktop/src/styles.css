@@ -1365,6 +1365,13 @@ dialog.kd-dialog-backdrop[open] {
 .ls-mic-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
 .ls-mic-row > div { flex: 1 1 180px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; }
 .ls-mic strong { color: var(--accent-ink); font-weight: 600; }
+.ls-source, .ls-source-menu { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
+.ls-source-name { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.ls-source-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ls-source-name svg { flex: none; }
+.ls-source-menu { flex-basis: 100%; padding-block: 4px 8px; }
+.ls-source-menu .kd-select { min-width: 0; width: min(290px, 100%); }
+.ls-source-menu span { flex-basis: 100%; }
 .ls-mic-results { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 8px 16px;
   background: var(--surface-soft); border-radius: var(--radius-ctrl); padding: 14px; margin-top: 8px; }
 

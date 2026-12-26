@@ -288,7 +288,7 @@ export function App(): JSX.Element {
       if (next) {
         setSnapshot(next);
         if (action !== "settings" && modelReady(next.settings.first_run)) {
-          setNotice("Speech model ready. Try the microphone on Home.");
+          setNotice("Speech model ready. Open Dictate and select Try mic.");
         }
       }
     } catch {

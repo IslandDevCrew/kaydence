@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { isTauriRuntime, type CapsuleStateSnapshot } from "../types/ipc";
+import { MicrophonePicker } from "./MicrophonePicker";
 
 type Input = {
   paused: boolean; device: string; received: boolean; speech: boolean;
@@ -134,6 +135,8 @@ export function MicrophoneBar({ capsule, ready, onSuccess }: {
           </button>}
         {practice && <button className="ls-link" onClick={() => void togglePractice(true)}>Cancel</button>}
       </div>
+      {native && !recording && !practice && <MicrophonePicker
+        disabled={busy || capsule.state === "arming" || capsule.state === "processing" || capsule.state === "model_loading"} />}
       {message && <p role="alert">{message}</p>}
       {result && !recording && <div className="ls-mic-results" role="status">
         <strong>Raw</strong><span>{result.raw}</span>
