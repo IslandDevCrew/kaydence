@@ -8,12 +8,13 @@
 //! ASR.
 #![allow(dead_code)]
 
+pub(crate) mod inputs;
 pub mod vad;
 pub mod wal;
 
 use crate::events::{SessionEvent, SessionId};
 use audioadapter_buffers::direct::InterleavedSlice;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use ringbuf::{
     traits::{Consumer, Producer, Split},
     HeapCons, HeapProd, HeapRb,
@@ -78,6 +79,8 @@ pub enum CaptureRuntimeError {
     Io(#[from] std::io::Error),
     #[error("no default input device")]
     NoInputDevice,
+    #[error("Selected input unavailable. Reconnect it or choose another microphone.")]
+    SelectedInputUnavailable,
     #[error("no supported input config can feed {0} Hz WAL PCM")]
     NoSupportedInputConfig(u32),
     #[error("unsupported input sample format: {0}")]
@@ -384,11 +387,8 @@ struct PreparedMicInput {
 }
 
 impl PreparedMicInput {
-    fn new() -> Result<Self, CaptureRuntimeError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or(CaptureRuntimeError::NoInputDevice)?;
+    fn new(selected: Option<&inputs::Endpoint>) -> Result<Self, CaptureRuntimeError> {
+        let device = inputs::resolve(selected)?;
         let supported = choose_input_config(&device)?;
         let sample_format = supported.sample_format();
         let config = supported.config();
@@ -396,10 +396,7 @@ impl PreparedMicInput {
         let source_sample_rate = config.sample_rate;
         let rb = HeapRb::<f32>::new((source_sample_rate as usize) * INPUT_RING_SECONDS);
         let (producer, consumer) = rb.split();
-        let device_name = device
-            .description()
-            .map(|info| info.name().to_owned())
-            .unwrap_or_else(|_| "Default input".to_owned());
+        let device_name = inputs::status_label(&device, selected);
         let monitor = Arc::new(MicMonitor::new(device_name));
         let stream = build_input_stream(
             &device,
@@ -427,6 +424,7 @@ pub struct WalCaptureRuntime {
     sessions_dir: PathBuf,
     active: Option<ActiveWalSession>,
     input_mode: CaptureInputMode,
+    selected_input: Option<inputs::Endpoint>,
     last_mic_fault: bool,
 }
 
@@ -444,6 +442,7 @@ impl WalCaptureRuntime {
             sessions_dir: app_data_dir.into().join("sessions"),
             active: None,
             input_mode,
+            selected_input: None,
             last_mic_fault: false,
         }
     }
@@ -491,7 +490,9 @@ impl WalCaptureRuntime {
         }
 
         let prepared_mic = match self.input_mode {
-            CaptureInputMode::DefaultMic => Some(PreparedMicInput::new()?),
+            CaptureInputMode::DefaultMic => {
+                Some(PreparedMicInput::new(self.selected_input.as_ref())?)
+            }
             CaptureInputMode::WalOnly => None,
         };
         let id = SessionId::new(Ulid::new());

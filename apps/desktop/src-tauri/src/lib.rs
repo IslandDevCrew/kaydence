@@ -3602,6 +3602,7 @@ fn model_task_label(task: models::ModelTask) -> &'static str {
 #[cfg(desktop)]
 struct HotkeyRuntime {
     practice: Option<practice::Practice>,
+    input_menu: audio::inputs::Menu,
     capture_timer: Option<capture_timer::CaptureTimer>,
     coordinator: hotkeys::CaptureCoordinator,
     recorder: audio::WalCaptureRuntime,
@@ -3738,6 +3739,7 @@ impl HotkeyRuntime {
             ),
             recorder,
             practice: None,
+            input_menu: audio::inputs::Menu::default(),
             capture_timer: None,
             history,
             target_resolver,
@@ -3936,6 +3938,9 @@ impl HotkeyRuntime {
             }
             // Backend errors can include local file paths and device names.
             let message = match error {
+                HotkeyRuntimeError::Audio(audio::CaptureRuntimeError::SelectedInputUnavailable) => {
+                    "Selected input unavailable. Reconnect it or choose another microphone."
+                }
                 HotkeyRuntimeError::History(_) => {
                     "Could not save recording history. Check local storage."
                 }
@@ -5539,6 +5544,8 @@ pub fn run() {
             get_capsule_state,
             set_live_preview,
             practice::begin_practice,
+            practice::microphone_inputs,
+            practice::choose_microphone,
             practice::finish_practice,
             practice::microphone_status,
             practice::pause_dictation,

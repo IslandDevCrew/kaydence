@@ -48,7 +48,12 @@ impl Practice {
     fn begin(mut recorder: audio::WalCaptureRuntime) -> Result<Self, String> {
         let id = recorder
             .start_capture(current_unix_ms())
-            .map_err(|_| "Could not start the microphone. Check input and permissions.")?;
+            .map_err(|e| match e {
+                audio::CaptureRuntimeError::SelectedInputUnavailable => {
+                    "Selected input unavailable. Reconnect it or choose another microphone."
+                }
+                _ => "Could not start the microphone. Check input and permissions.",
+            })?;
         let token = id.0.to_string();
         let path = recorder.sessions_dir().join(format!("{token}.wav"));
         Ok(Self {
@@ -111,6 +116,101 @@ pub(super) fn abort(handle: &HotkeyRuntimeHandle) {
         }
     }
 }
+#[derive(Serialize)]
+pub(super) struct InputMenu {
+    current: Option<String>,
+    choices: Vec<audio::inputs::Choice>,
+}
+
+fn require_focus(window: &tauri::WebviewWindow) -> Result<(), String> {
+    main_only(window)?;
+    if !window.is_focused().unwrap_or(false) {
+        return Err("Return to Kaydence to choose a microphone.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(super) async fn microphone_inputs(
+    window: tauri::WebviewWindow,
+    handle: tauri::State<'_, HotkeyRuntimeHandle>,
+    list: bool,
+) -> Result<InputMenu, String> {
+    main_only(&window)?;
+    let shared = runtime(&handle)?;
+    let busy = "Finish recording before choosing a microphone.";
+    {
+        let guard = shared.try_lock().map_err(|_| "Recorder busy.")?;
+        if !list {
+            return Ok(InputMenu {
+                current: guard.recorder.selected_label().map(str::to_owned),
+                choices: Vec::new(),
+            });
+        }
+        if !guard.is_idle() {
+            return Err(busy.into());
+        }
+    }
+    require_focus(&window)?;
+    // Drivers can stall while probing hardware. Never block the hotkey lock.
+    let devices = tauri::async_runtime::spawn_blocking(audio::inputs::enumerate)
+        .await
+        .map_err(|_| "Could not list microphones.")??;
+    require_focus(&window)?;
+    let mut guard = shared.try_lock().map_err(|_| "Recorder busy.")?;
+    if !guard.is_idle() {
+        return Err(busy.into());
+    }
+    let HotkeyRuntime {
+        input_menu,
+        recorder,
+        ..
+    } = &mut *guard;
+    Ok(InputMenu {
+        current: recorder.selected_label().map(str::to_owned),
+        choices: input_menu.refresh(devices, recorder),
+    })
+}
+
+#[tauri::command]
+pub(super) async fn choose_microphone(
+    window: tauri::WebviewWindow,
+    handle: tauri::State<'_, HotkeyRuntimeHandle>,
+    token: String,
+) -> Result<Option<String>, String> {
+    require_focus(&window)?;
+    let shared = runtime(&handle)?;
+    let selection = {
+        let guard = shared.try_lock().map_err(|_| "Recorder busy.")?;
+        if !guard.is_idle() {
+            return Err("Finish recording before changing the microphone.".into());
+        }
+        guard.input_menu.candidate(&token)?
+    };
+    if let Some(choice) = selection {
+        let found = tauri::async_runtime::spawn_blocking(move || audio::inputs::available(&choice))
+            .await
+            .map_err(|_| "Could not check the microphone.")?;
+        if !found {
+            return Err("Input unavailable. Refresh and choose again.".into());
+        }
+    }
+    // An async device probe may race refresh, recording or a focus change.
+    // Recheck all three before committing even a previously valid token.
+    require_focus(&window)?;
+    let mut guard = shared.try_lock().map_err(|_| "Recorder busy.")?;
+    if !guard.is_idle() {
+        return Err("Finish recording before changing the microphone.".into());
+    }
+    let HotkeyRuntime {
+        input_menu,
+        recorder,
+        ..
+    } = &mut *guard;
+    input_menu.choose(&token, recorder)?;
+    Ok(recorder.selected_label().map(str::to_owned))
+}
+
 #[tauri::command]
 pub(super) fn begin_practice(
     window: tauri::WebviewWindow,
@@ -143,7 +243,7 @@ pub(super) fn begin_practice(
     if dir.is_symlink() || dir.join("sessions").is_symlink() {
         return Err("Private storage unavailable.".into());
     }
-    let p = Practice::begin(audio::WalCaptureRuntime::new(dir))?;
+    let p = Practice::begin(guard.recorder.practice_recorder(dir))?;
     let token = p.token.clone();
     let expected = token.clone();
     let weak = Arc::downgrade(&runtime);
