@@ -121,7 +121,7 @@ pub fn copy_text_to_clipboard(text: &str, concealed: bool) -> Result<(), InjectE
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (text, concealed);
-        Err(InjectError(
+        Err(InjectError::Message(
             "clipboard copy unavailable on this platform".to_string(),
         ))
     }
@@ -224,6 +224,14 @@ pub struct InjectorCaps {
     pub clipboard: bool,
 }
 
+impl InjectorCaps {
+    const NONE: Self = Self {
+        native_text_insert: false,
+        keystroke: KeystrokeChannel::None,
+        clipboard: false,
+    };
+}
+
 /// The chosen delivery path for one injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectPlan {
@@ -269,9 +277,61 @@ pub fn plan_method(plan: InjectPlan) -> Option<InjectMethod> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClipboardSnapshot(pub Option<String>);
 
-/// An injection-layer error carrying a user-surfaceable message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InjectError(pub String);
+/// Keep a secure verdict distinct from operational failures all the way
+/// through the last native check. Focus may change again after the refusal.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InjectError {
+    #[error("Secure field focused")]
+    SecureField,
+    #[error("Secure field focused after partial delivery")]
+    PartialSecureField,
+    #[error("No editable target or injection channel")]
+    Unavailable,
+    #[error("{0}")]
+    Message(String),
+}
+
+impl InjectError {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn after_partial_send(self) -> Self {
+        match self {
+            Self::SecureField | Self::PartialSecureField => Self::PartialSecureField,
+            _ => Self::Message("Focus changed during insertion".into()),
+        }
+    }
+}
+
+/// Self-test commands can exercise a backend directly. The desktop always
+/// binds a specific app before first delivery and both kinds of Held retry.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Default, Debug)]
+struct Destination(Option<String>);
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl Destination {
+    fn bind(&mut self, target: Option<&AppRef>) {
+        self.0 = Some(target.map(|t| t.id.clone()).unwrap_or_default());
+    }
+
+    fn verify(&self) -> Result<(), InjectError> {
+        use crate::profiles::FrontmostAppDetector;
+        self.check_with(|| crate::profiles::PlatformFrontmostAppDetector::default().frontmost_app())
+    }
+
+    fn check_with(&self, current: impl FnOnce() -> Option<AppRef>) -> Result<(), InjectError> {
+        let Some(bound) = self.0.as_deref() else {
+            return Ok(());
+        };
+        if !bound.trim().is_empty()
+            && bound != crate::profiles::UNKNOWN_APP_ID
+            && current().is_some_and(|app| app.id == bound)
+        {
+            Ok(())
+        } else {
+            Err(InjectError::Unavailable)
+        }
+    }
+}
 
 /// The minimal clipboard the fallback needs. Backend-provided; mocked in tests.
 pub trait Clipboard {
@@ -290,9 +350,10 @@ pub fn clipboard_paste<C: Clipboard>(
     paste: impl FnOnce() -> Result<(), InjectError>,
 ) -> Result<(), InjectError> {
     let snap = cb.snapshot();
-    if let Err(e) = cb.set_text(text) {
-        let _ = cb.restore(snap); // set failed; restore for safety, keep the set error
-        return Err(e);
+    if cb.set_text(text).is_err() {
+        let _ = cb.restore(snap);
+        // No key was sent. Keep the item eligible for an explicit retry.
+        return Err(InjectError::Unavailable);
     }
     let pasted = paste();
     let restored = cb.restore(snap);
@@ -310,8 +371,8 @@ pub enum InjectFailure {
     Error(String),
 }
 
-/// Map an injection attempt to the typed `SessionEvent` it emits. Finalized text
-/// is never lost: `Held`/`Failed` still leave it in history (non-negotiable #2).
+/// Map an injection attempt to the typed `SessionEvent` it emits. An ordinary
+/// failure remains recoverable. Secure-field refusals stay in memory only.
 pub fn outcome_event(id: SessionId, result: Result<InjectMethod, InjectFailure>) -> SessionEvent {
     match result {
         Ok(method) => SessionEvent::Injected { id, method },
@@ -331,12 +392,34 @@ pub fn outcome_event(id: SessionId, result: Result<InjectMethod, InjectFailure>)
 /// (policy → selection → fallback) is the free functions above so it is tested
 /// without any backend.
 pub trait TextInjector {
+    /// Bind the verified app before a delivery attempt. Native backends
+    /// recheck it after blocking probes and before every synthetic batch.
+    fn bind_destination(&mut self, _target: Option<&AppRef>) {}
     fn caps(&self) -> InjectorCaps;
+    /// An adapter that probes focus during capability selection must report
+    /// secure focus here. An empty capability set loses the reason.
+    fn checked_caps(&self, _policy: UnknownFieldPolicy) -> Result<InjectorCaps, InjectError> {
+        Ok(self.caps())
+    }
     fn focused_field(&self) -> FieldKind;
     fn insert_native(&mut self, text: &str) -> Result<(), InjectError>;
     fn synth_text(&mut self, text: &str) -> Result<(), InjectError>;
+    fn synth_checked(
+        &mut self,
+        text: &str,
+        _policy: UnknownFieldPolicy,
+    ) -> Result<(), InjectError> {
+        self.synth_text(text)
+    }
+    fn paste_checked(
+        &mut self,
+        text: &str,
+        _policy: UnknownFieldPolicy,
+    ) -> Result<(), InjectError> {
+        self.paste_clipboard(text)
+    }
     fn paste_clipboard(&mut self, _text: &str) -> Result<(), InjectError> {
-        Err(InjectError(
+        Err(InjectError::Message(
             "clipboard paste not implemented for this backend".to_string(),
         ))
     }
@@ -352,30 +435,58 @@ pub fn inject_committed_text<I>(
 where
     I: TextInjector + ?Sized,
 {
-    match decide_secure(injector.focused_field(), unknown_policy) {
+    delivery_attempt(injector, id, text, unknown_policy, prefer_clipboard).event
+}
+
+/// A failed send can have side effects. Keep this distinction separate from
+/// the history event, particularly for protected text that must stay in RAM.
+#[derive(Debug)]
+pub(crate) struct DeliveryAttempt {
+    pub event: SessionEvent,
+    pub uncertain: bool,
+}
+
+pub(crate) fn delivery_attempt<I: TextInjector + ?Sized>(
+    injector: &mut I,
+    id: SessionId,
+    text: &str,
+    unknown_policy: UnknownFieldPolicy,
+    prefer_clipboard: bool,
+) -> DeliveryAttempt {
+    let mut uncertain = false;
+    let event = match decide_secure(injector.focused_field(), unknown_policy) {
         PolicyDecision::Refuse(reason) => outcome_event(id, Err(InjectFailure::Held(reason))),
         PolicyDecision::Inject { .. } => {
-            let plan = select_plan(injector.caps(), prefer_clipboard);
-            let result = match plan {
-                InjectPlan::Native => injector
-                    .insert_native(text)
-                    .map(|_| InjectMethod::Native)
-                    .map_err(|err| InjectFailure::Error(err.0)),
-                InjectPlan::Keystroke(_) => injector
-                    .synth_text(text)
-                    .map(|_| InjectMethod::Keystroke)
-                    .map_err(|err| InjectFailure::Error(err.0)),
-                InjectPlan::Clipboard(_) => injector
-                    .paste_clipboard(text)
-                    .map(|_| InjectMethod::ClipboardRestore)
-                    .map_err(|err| InjectFailure::Error(err.0)),
-                InjectPlan::Unavailable => Err(InjectFailure::Error(
-                    "no injection channel available".to_string(),
-                )),
-            };
+            let result = injector
+                .checked_caps(unknown_policy)
+                .and_then(|caps| match select_plan(caps, prefer_clipboard) {
+                    InjectPlan::Native => {
+                        injector.insert_native(text).map(|_| InjectMethod::Native)
+                    }
+                    InjectPlan::Keystroke(_) => injector
+                        .synth_checked(text, unknown_policy)
+                        .map(|_| InjectMethod::Keystroke),
+                    InjectPlan::Clipboard(_) => injector
+                        .paste_checked(text, unknown_policy)
+                        .map(|_| InjectMethod::ClipboardRestore),
+                    InjectPlan::Unavailable => Err(InjectError::Unavailable),
+                })
+                .map_err(|error| match error {
+                    InjectError::SecureField => InjectFailure::Held(HoldReason::SecureField),
+                    InjectError::Unavailable => InjectFailure::Held(HoldReason::NoTarget),
+                    InjectError::PartialSecureField => {
+                        uncertain = true;
+                        InjectFailure::Held(HoldReason::SecureField)
+                    }
+                    InjectError::Message(message) => {
+                        uncertain = true;
+                        InjectFailure::Error(message)
+                    }
+                });
             outcome_event(id, result)
         }
-    }
+    };
+    DeliveryAttempt { event, uncertain }
 }
 
 /// Placeholder backend used until ADR-0013's per-OS implementations land. It
@@ -387,23 +498,19 @@ pub struct UnimplementedInjector {
 
 impl TextInjector for UnimplementedInjector {
     fn caps(&self) -> InjectorCaps {
-        InjectorCaps {
-            native_text_insert: false,
-            keystroke: KeystrokeChannel::None,
-            clipboard: false,
-        }
+        InjectorCaps::NONE
     }
     fn focused_field(&self) -> FieldKind {
         FieldKind::NoTarget
     }
     fn insert_native(&mut self, _text: &str) -> Result<(), InjectError> {
-        Err(InjectError(format!(
+        Err(InjectError::Message(format!(
             "native insert not yet implemented on {}",
             self.platform
         )))
     }
     fn synth_text(&mut self, _text: &str) -> Result<(), InjectError> {
-        Err(InjectError(format!(
+        Err(InjectError::Message(format!(
             "keystroke synth not yet implemented on {}",
             self.platform
         )))
@@ -427,12 +534,12 @@ pub type PlatformTextInjector = UnimplementedInjector;
 pub fn platform_injector() -> PlatformTextInjector {
     #[cfg(target_os = "macos")]
     {
-        macos::MacOsTextInjector
+        macos::MacOsTextInjector::default()
     }
 
     #[cfg(target_os = "windows")]
     {
-        windows::WindowsTextInjector
+        windows::WindowsTextInjector::default()
     }
 
     #[cfg(target_os = "linux")]
@@ -506,6 +613,33 @@ mod tests {
         assert_eq!(
             UnknownFieldPolicy::from_focus_policy(crate::settings::UnknownFocusPolicy::Refuse),
             UnknownFieldPolicy::Strict
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn destination_checks_the_bound_app_again_on_each_batch() {
+        let app = |name: &str| AppRef {
+            id: name.to_string(),
+            name: name.to_string(),
+        };
+        let mut destination = Destination::default();
+        destination.bind(Some(&app("editor")));
+        assert!(destination.check_with(|| Some(app("editor"))).is_ok());
+        let moved = destination.check_with(|| Some(app("mail")));
+        assert_eq!(moved, Err(InjectError::Unavailable));
+        assert!(matches!(
+            moved.map_err(InjectError::after_partial_send),
+            Err(InjectError::Message(_))
+        ));
+        assert_eq!(
+            destination.check_with(|| None),
+            Err(InjectError::Unavailable)
+        );
+        destination.bind(None);
+        assert_eq!(
+            destination.check_with(|| Some(app("editor"))),
+            Err(InjectError::Unavailable)
         );
     }
 
@@ -625,6 +759,29 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_setup_failure_is_retryable_without_pasting() {
+        struct Busy(bool);
+        impl Clipboard for Busy {
+            fn snapshot(&mut self) -> ClipboardSnapshot {
+                ClipboardSnapshot::default()
+            }
+            fn set_text(&mut self, _: &str) -> Result<(), InjectError> {
+                Err(InjectError::Message("clipboard busy".into()))
+            }
+            fn restore(&mut self, _: ClipboardSnapshot) -> Result<(), InjectError> {
+                self.0 = true;
+                Ok(())
+            }
+        }
+        let mut cb = Busy(false);
+        assert_eq!(
+            clipboard_paste(&mut cb, "queued", || panic!("paste attempted")),
+            Err(InjectError::Unavailable)
+        );
+        assert!(cb.0);
+    }
+
+    #[test]
     fn clipboard_paste_restores_original_on_success() {
         let mut cb = MockClipboard {
             current: Some("user copied this".into()),
@@ -643,7 +800,7 @@ mod tests {
             log: vec![],
         };
         let r = clipboard_paste(&mut cb, "dictated", || {
-            Err(InjectError("paste key failed".into()))
+            Err(InjectError::Message("paste key failed".into()))
         });
         assert!(r.is_err()); // the paste error surfaces
         assert_eq!(cb.current.as_deref(), Some("original")); // but the clipboard is intact
@@ -721,7 +878,7 @@ mod tests {
 
         fn insert_native(&mut self, text: &str) -> Result<(), InjectError> {
             if let Some(error) = &self.native_error {
-                Err(InjectError(error.clone()))
+                Err(InjectError::Message(error.clone()))
             } else {
                 self.delivered.push(text.to_string());
                 Ok(())
@@ -730,7 +887,7 @@ mod tests {
 
         fn synth_text(&mut self, text: &str) -> Result<(), InjectError> {
             if let Some(error) = &self.synth_error {
-                Err(InjectError(error.clone()))
+                Err(InjectError::Message(error.clone()))
             } else {
                 self.delivered.push(text.to_string());
                 Ok(())
@@ -739,7 +896,7 @@ mod tests {
 
         fn paste_clipboard(&mut self, text: &str) -> Result<(), InjectError> {
             if let Some(error) = &self.paste_error {
-                Err(InjectError(error.clone()))
+                Err(InjectError::Message(error.clone()))
             } else {
                 self.delivered.push(text.to_string());
                 Ok(())

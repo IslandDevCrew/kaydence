@@ -556,6 +556,10 @@ pub struct FirstRunStatus {
     pub next_step: FirstRunNextStep,
     pub permission_requirements: Vec<FirstRunPermissionRequirement>,
     pub microphone_permission_ready: bool,
+    /// A completed insertion observed in this process. Historical setup
+    /// timestamps cannot establish current access or prove a specific API.
+    #[serde(default)]
+    pub delivery_observed: bool,
     pub input_permission_ready: bool,
     pub hotkey_registered: bool,
     pub hotkey_registration_error: Option<String>,
@@ -576,6 +580,7 @@ impl Default for FirstRunStatus {
             next_step: FirstRunNextStep::default(),
             permission_requirements: first_run_permission_requirements(),
             microphone_permission_ready: false,
+            delivery_observed: false,
             input_permission_ready: false,
             hotkey_registered: false,
             hotkey_registration_error: None,
@@ -946,6 +951,10 @@ pub struct FirstRunModelDownloadPreflight {
     pub file: String,
     pub state: FirstRunModelState,
     pub detail: String,
+    /// The reviewed client is compiled into this build. Registry metadata can
+    /// be available even in an offline build, e.g. for local file import.
+    #[serde(default)]
+    pub download_enabled: bool,
     pub available: bool,
     pub destination_path: Option<String>,
     pub expected_sha256: Option<String>,

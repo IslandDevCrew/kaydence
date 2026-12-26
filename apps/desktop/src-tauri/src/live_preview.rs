@@ -46,6 +46,8 @@ struct Grant {
     enabled: bool,
     active: Option<SessionId>,
     pending: Option<Request>,
+    // A revoked preview must not revoke a secure verdict for this capture.
+    secure_session: Option<SessionId>,
 }
 
 #[derive(Default, Debug)]
@@ -61,32 +63,33 @@ impl Preview {
             return false;
         };
         if !enabled {
-            *grant = Grant::default();
+            grant.active = None;
+            grant.pending = None;
         }
         grant.enabled = enabled;
         enabled
     }
 
-    pub(super) fn stop(&self) {
-        if let Ok(mut grant) = self.grant.lock() {
-            grant.active = None;
-            grant.pending = None;
-        }
+    pub(super) fn stop(&self) -> Option<SessionId> {
+        let mut grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
+        grant.active = None;
+        grant.pending = None;
+        grant.secure_session.take()
     }
 
+    // Capture and preview share the start verdict, including when drafts
+    // are disabled. Only an explicitly editable field can receive drafts.
     pub(super) fn arm(
         &self,
         id: SessionId,
         target: &SessionTarget,
         dir: &Path,
         injector: &dyn TextInjector,
-    ) {
-        if !self.grant.lock().is_ok_and(|g| g.enabled) {
-            return;
-        }
+    ) -> FieldKind {
+        let field = injector.focused_field();
         let bound = focus_target(target);
-        if !bound.verified || injector.focused_field() != FieldKind::Editable {
-            return;
+        if !bound.verified || field != FieldKind::Editable {
+            return field;
         }
         if let Ok(mut grant) = self.grant.lock() {
             if grant.enabled {
@@ -98,10 +101,51 @@ impl Preview {
                 });
             }
         }
+        field
+    }
+
+    fn editable(&self, job: &Request, inspector: &dyn TextInjector) -> bool {
+        // Serialize the actual field observation with stop. Never wait for
+        // the worker's decoder or audio read on the release path.
+        let Ok(mut grant) = self.grant.lock() else {
+            return false;
+        };
+        if grant.active != Some(job.id) {
+            return false;
+        }
+        let field = inspector.focused_field();
+        if field == FieldKind::Secure {
+            grant.secure_session = Some(job.id);
+            if !job
+                .wal
+                .parent()
+                .is_some_and(|dir| super::exclude_from_recovery(dir, job.id))
+            {
+                eprintln!("Could not mark private recording for cleanup");
+            }
+        }
+        field == FieldKind::Editable
     }
 
     fn active(&self, id: SessionId) -> bool {
         self.grant.lock().is_ok_and(|g| g.active == Some(id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_pending_until_refusal(
+        &self,
+        resolver: &mut dyn ResolveSessionTarget,
+        inspector: &dyn TextInjector,
+    ) {
+        let job = self.grant.lock().unwrap().pending.take().unwrap();
+        run(
+            self,
+            job,
+            &mut engine::EngineStack::empty(),
+            resolver,
+            inspector,
+            |draft| assert!(draft.text.is_none()),
+        );
     }
 
     // Serialize only the final eligibility check and publication with stop.
@@ -203,8 +247,9 @@ fn run(
     let mut seen = 0;
     let mut safe = || {
         let current = focus_target(&resolver.resolve_session_target());
-        inject::verify_focus_binding(&job.bound, &current).is_ok()
-            && inspector.focused_field() == FieldKind::Editable
+        // A password field in a different application is still a refusal.
+        preview.editable(&job, inspector)
+            && inject::verify_focus_binding(&job.bound, &current).is_ok()
     };
     // Checking after every read and decode makes a failed focus check final
     // for this capture, even if the user switches back to the original app.

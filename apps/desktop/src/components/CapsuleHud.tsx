@@ -35,7 +35,7 @@ export function CapsuleHud({ capsule: c, view, enabled, pinned, onPin, onKeepRef
     processing: "Transcribing locally…",
     delivered: c.reason?.replace(/^Inserted\./, "Sent.") || "Sent",
     held: "Held for review",
-    refused: "Protected field · nothing inserted",
+    refused: "Protected field · delivery stopped",
     permission_needed: "Permission needed",
     error: "Notice",
     model_loading: "Loading local model…",
@@ -52,7 +52,9 @@ export function CapsuleHud({ capsule: c, view, enabled, pinned, onPin, onKeepRef
         {(c.state === "held" || c.state === "permission_needed") && !pinned &&
           <button className="ls-link" onClick={() => onNavigate(c.state === "held" ? "home" : "doctor")}>
             {c.state === "held" ? "Review" : "Check access"}</button>}
-        {c.state === "refused" && seconds > 0 && <>
+        {c.state === "refused" && !c.utteranceId &&
+          <button className="ls-link" onClick={onDismiss}>Dismiss</button>}
+        {c.state === "refused" && c.utteranceId && seconds > 0 && <>
           <span>{seconds}s</span>
           <button className="kd-btn" onClick={onDiscardRefused}>Discard</button>
           <button className="kd-btn" onClick={onKeepRefused}>Keep held</button>

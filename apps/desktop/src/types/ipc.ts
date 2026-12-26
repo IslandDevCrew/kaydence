@@ -45,6 +45,7 @@ export interface HeldUtteranceDto {
   targetApp?: string | null;
   createdAtMs?: number | null;
   expiresAtMs?: number | null;
+  transientOnly?: boolean;
 }
 
 export interface LexiconEntryDto {
@@ -64,6 +65,7 @@ export interface SystemDoctorReport {
   fallbackHotkey: string;
   microphoneGranted: boolean;
   accessibilityGranted: boolean;
+  deliveryObserved?: boolean;
   secureInputActive: boolean;
   ephemeralWalEnabled: boolean;
   notes: string[];
@@ -142,8 +144,21 @@ export interface FirstRunAsrCandidate {
   min_hw: string;
   state: "ready" | "missing" | "blocked";
   detail: string;
+  download_available: boolean;
+  license_review_required: boolean;
   selected: boolean;
   recommendation: string | null;
+}
+
+export interface ModelPreflight {
+  model_id: string;
+  file: string;
+  available: boolean;
+  download_enabled: boolean;
+  sources: string[];
+  expected_sha256: string | null;
+  license: string;
+  license_review_required: boolean;
 }
 
 export interface AppSnapshot {
@@ -314,23 +329,27 @@ let previewSnapshotState: AppSnapshot = {
           id: "whisper-base-en-q5_1",
           lane: "gpu",
           runtime: "whisper_cpp",
-          size_mb: 59,
+          size_mb: 57,
           min_hw: "Apple Metal / AVX2 CPU",
           state: "ready",
-          detail: "46 ms Metal / 79 ms Mac CPU / 622 ms Win /O2 / 742 ms Linux CPU",
+          detail: "Sample local model",
+          download_available: false,
+          license_review_required: false,
           selected: true,
           recommendation: "Recommended daily local default",
         },
         {
-          id: "parakeet-ctc-int8",
+          id: "onnx-ctc-asr",
           lane: "cpu",
           runtime: "ort_onnx",
           size_mb: 118,
           min_hw: "AVX2 / OpenVINO / DirectML",
-          state: "ready",
-          detail: "Streaming CTC lane within 250 MB resident budget",
+          state: "blocked",
+          detail: "Registry checksum pending",
+          download_available: false,
+          license_review_required: false,
           selected: false,
-          recommendation: "Low-latency CPU streaming lane",
+          recommendation: null,
         },
       ],
       asr_runtime: {
@@ -628,12 +647,12 @@ export async function fetchHeldUtterances(): Promise<HeldUtteranceDto[]> {
 
 export async function recoverHeldUtterance(
   id: string,
-  copyToClipboard: boolean,
+  action: "keep" | "copy" | "insert",
 ): Promise<string> {
   if (!isTauri()) {
     const found = previewHeld.find((item) => item.id === id);
     const text = found?.text ?? "";
-    if (!copyToClipboard) {
+    if (action === "insert") {
       previewHeld = previewHeld.filter((item) => item.id !== id);
       previewCapsule = {
         state: "delivered",
@@ -641,19 +660,19 @@ export async function recoverHeldUtterance(
         latencyMs: 38,
         utteranceId: id,
       };
-    } else if (typeof navigator.clipboard?.writeText === "function") {
+    } else if (action === "copy") {
       await navigator.clipboard.writeText(text);
     }
     return text;
   }
-  return invoke<string>("recover_held_utterance", { id, copyToClipboard });
+  return invoke<string>("recover_held_utterance", { id, action, requestedAtMs: Date.now() });
 }
 
 export async function discardHeldUtterance(id: string): Promise<void> {
   if (!isTauri()) {
     previewHeld = previewHeld.filter((item) => item.id !== id);
     if (previewCapsule.utteranceId === id) {
-      previewCapsule = { state: "idle", text: previewCapsule.text };
+      previewCapsule = { state: "idle" };
     }
     return;
   }
@@ -751,7 +770,7 @@ export async function fetchSystemDoctorReport(osHint: OsSkin): Promise<SystemDoc
       notes: [
         "Rootless Wayland zwp_virtual_keyboard_v1 active with K-11 modifier guard.",
         "AT-SPI secure-field refusal holds focus changes safely.",
-        "Waybar JSON status available via kaydence-ctl record status.",
+        "Waybar can show plain text from kaydence-ctl record status.",
       ],
     };
   }
@@ -776,7 +795,7 @@ export async function fetchSystemDoctorReport(osHint: OsSkin): Promise<SystemDoc
 
 export async function openOsPermissionSettings(requirementId: string): Promise<string> {
   if (!isTauri()) {
-    return `Opened OS settings pane for ${requirementId} (auto-polls on focus return).`;
+    return "Open the desktop app to check system permissions.";
   }
   const outcome = await invoke<{ opened: boolean; manual_step: string }>(
     "open_first_run_permission_settings",
@@ -949,14 +968,27 @@ export async function selectLocalAsrModel(modelId: string): Promise<AppSnapshot>
   return invoke<AppSnapshot>("select_asr_model", { modelId });
 }
 
-export async function pickAndInstallModelArtifact(modelId: string): Promise<AppSnapshot | null> {
-  if (!isTauri()) return structuredClone(previewSnapshotState);
+export function modelPreflight(modelId: string): Promise<ModelPreflight> {
+  return invoke<ModelPreflight>("first_run_model_download_preflight", { modelId });
+}
+
+export async function downloadModel(modelId: string): Promise<AppSnapshot> {
+  const result = await invoke<{ snapshot: AppSnapshot }>("first_run_model_download", { modelId });
+  return result.snapshot;
+}
+
+export function recheckModel(): Promise<AppSnapshot> {
+  return invoke<AppSnapshot>("refresh_model_readiness");
+}
+
+export async function pickAndInstallModelArtifact(modelId: string, beforeInstall: () => Promise<boolean>): Promise<AppSnapshot | null> {
+  if (!isTauri()) return null;
   const selected = await openDialog({
     multiple: false,
     directory: false,
     filters: [{ name: "Verified Model Artifact", extensions: ["bin", "onnx", "gguf"] }],
   });
-  if (selected === null || Array.isArray(selected)) return null;
+  if (selected === null || Array.isArray(selected) || !await beforeInstall()) return null;
   return invoke<AppSnapshot>("install_model_artifact", {
     modelId,
     sourcePath: selected,

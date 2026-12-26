@@ -1208,6 +1208,17 @@ dialog.kd-dialog-backdrop[open] {
 .ls-home h1 { font-size: clamp(25px, 3.1vw, 40px); font-weight: 630; letter-spacing: -.045em; }
 .ls-home .kd-keycap { height: 53px; color: var(--accent-ink); }
 .ls-home .kd-held-drawer { flex-wrap: wrap; }
+.ls-held-text { min-width: 0; flex: 1 1 170px; overflow-wrap: anywhere; }
+.kd-held-drawer [role="status"] { flex: 1 1 170px; overflow-wrap: anywhere; }
+.ls-model { display: grid; gap: 10px; font-size: var(--text-xs); overflow-wrap: anywhere; }
+.ls-model-head, .ls-model-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ls-model-head > div { flex: 2 1 24em; }
+.ls-model-head .kd-select { flex: 1 1 20em; max-width: 100%; }
+.ls-model h1 { font-family: var(--font-display); margin: 0; line-height: 1.15; }
+.ls-model p { margin: 4px 0 0; color: var(--muted); line-height: 1.45; }
+.ls-model-actions > span { margin-right: auto; }
+.ls-model summary { width: fit-content; color: var(--accent-ink); cursor: pointer; }
+.ls-model details code { display: block; margin-top: 6px; user-select: text; }
 .ls-layout { display: grid; gap: 12px; grid-template-columns: minmax(0, 1.85fr) minmax(210px, 1fr); }
 .ls-panel {
   padding: clamp(14px, 1.75vw, 26px); display: flex; flex-direction: column; min-width: 0;
@@ -1356,3 +1367,16 @@ dialog.kd-dialog-backdrop[open] {
 .ls-mic strong { color: var(--accent-ink); font-weight: 600; }
 .ls-mic-results { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 8px 16px;
   background: var(--surface-soft); border-radius: var(--radius-ctrl); padding: 14px; margin-top: 8px; }
+
+/* Evidence from this session stays separate from platform setup advice. */
+.ls-doctor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.ls-actions, .ls-doctor-check { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ls-doctor-check { justify-content: space-between; padding: 12px 0; }
+.ls-doctor-check > div { flex: 1 1 230px; min-width: 0; }
+.ls-doctor-check:first-child { padding-top: 0; }
+.ls-doctor-check:last-child { padding-bottom: 0; }
+.ls-doctor-check + .ls-doctor-check { border-top: 1px solid var(--line); }
+.ls-doctor .kd-card p { font-size: var(--text-xs); color: var(--muted); line-height: 1.55; margin: 5px 0 0; }
+.ls-doctor .kd-card .ls-actions { margin-top: 10px; }
+.ls-doctor .kd-card { font-size: var(--text-sm); }
+.ls-doctor summary { cursor: pointer; font-weight: 600; }

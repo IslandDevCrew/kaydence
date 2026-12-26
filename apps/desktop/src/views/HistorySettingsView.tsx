@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { UiIcon } from "../components/BrandMark";
 import { AppCleanup } from "../components/AppCleanup";
 import type {
@@ -23,8 +23,11 @@ export interface HistorySettingsViewProps {
   historyNote: string | null;
   sessions: HistorySession[];
   snapshot: AppSnapshot;
-  onSelectModel: (modelId: string) => Promise<void>;
-  onInstallLocalModel: (modelId: string) => Promise<void>;
+  modelSetup: ReactNode;
+  compositorShortcut: boolean;
+  activeShortcut: string;
+  optionFallback: boolean;
+  settingsBusy: boolean;
   onChangeHotkeyBinding: (binding: string) => Promise<void>;
   onChangeHotkeyMode: (mode: HotkeyMode) => Promise<void>;
   onPlayAudio: (sessionId: string) => Promise<void>;
@@ -39,8 +42,11 @@ export function HistorySettingsView({
   historyNote,
   sessions,
   snapshot,
-  onSelectModel,
-  onInstallLocalModel,
+  modelSetup,
+  compositorShortcut,
+  activeShortcut,
+  optionFallback,
+  settingsBusy,
   onChangeHotkeyBinding,
   onChangeHotkeyMode,
   onPlayAudio,
@@ -51,10 +57,8 @@ export function HistorySettingsView({
 }: HistorySettingsViewProps): JSX.Element {
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
+  const [copyStatus, setCopyStatus] = useState("");
 
-  const selectedModel =
-    snapshot.settings.first_run.selected_asr_model_id ?? "whisper-base-en-q5_1";
-  const candidates = snapshot.settings.first_run.asr_candidates;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
       <header className="kd-view-head">
@@ -62,8 +66,7 @@ export function HistorySettingsView({
           <div className="kd-eyebrow">Local audio &amp; text</div>
           <h1>History &amp; Settings</h1>
           <p>
-            Inspect local dictation sessions, verify ephemeral WAL audio cleanup, and select
-            verified offline ASR models or hold-key bindings.
+            Review recent dictations and choose your local speech model and shortcut.
           </p>
         </div>
         <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
@@ -73,7 +76,7 @@ export function HistorySettingsView({
             aria-pressed={showRaw}
             onClick={() => setShowRaw((v) => !v)}
           >
-            {showRaw ? "Showing Raw ASR" : "Showing Cleaned Text"}
+            {showRaw ? "Show cleaned text" : "Show original words"}
           </button>
           <button type="button" className="kd-btn" onClick={() => void onRefreshHistory()}>
             Refresh
@@ -86,11 +89,12 @@ export function HistorySettingsView({
             aria-expanded={confirmPurge}
             onClick={() => setConfirmPurge(!confirmPurge)}
           >
-            Purge All History
+            Clear history
           </button>
         </div>
       </header>
 
+      {modelSetup}
       {confirmPurge && (
         <section className="kd-card" aria-label="Confirm history deletion">
           <p role="alert">Delete all local history, held text, saved session audio and history exports? This cannot be undone.</p>
@@ -109,6 +113,7 @@ export function HistorySettingsView({
 
       <div className="kd-two-col">
         <section className="kd-card" aria-label="Local dictation history">
+          {copyStatus && <p className="ls-quiet" role="status">{copyStatus}</p>}
           <div className="kd-eyebrow" style={{ marginBottom: "6px" }}>
             Local History ({sessions.length} sessions · {snapshot.settings.privacy.history_retention_days}d retention)
           </div>
@@ -177,13 +182,15 @@ export function HistorySettingsView({
                       }}
                     >
                       <UiIcon name="lock" />
-                      <span>Pre-persist SecureField guard blocked disk write.</span>
+                      <span>Text hidden for this protected field.</span>
                     </div>
                   ) : (
-                    <div style={{ fontSize: "var(--text-sm)" }}>
-                      {displayed ?? "Session metadata only (ephemeral audio unlinked)."}
+                    <div style={{ fontSize: "var(--text-sm)", overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>
+                      {displayed ?? "No transcript available."}
                     </div>
                   )}
+                  {session.failure?.stage === "inject" && !isSecure &&
+                    <span className="ls-quiet">Check the destination before reusing this text. Some words may already be there.</span>}
 
                   {activeAudio?.sessionId === session.id ? (
                     <audio controls preload="metadata" style={{ width: "100%", height: "30px" }}>
@@ -192,6 +199,13 @@ export function HistorySettingsView({
                   ) : null}
 
                   <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                    {!isSecure && displayed && <button type="button" className="kd-btn"
+                      style={{ minHeight: "24px" }}
+                      onClick={async () => {
+                        try { await navigator.clipboard.writeText(displayed); setCopyStatus("Copied the displayed text."); }
+                        catch { setCopyStatus("Couldn’t copy. Select the text and use your usual copy shortcut."); }
+                        window.setTimeout(() => setCopyStatus(""), 2500);
+                      }}>Copy text</button>}
                     {session.audio_path ? (
                       <button
                         type="button"
@@ -227,44 +241,22 @@ export function HistorySettingsView({
 
         <div className="kd-col">
           <AppCleanup sessions={sessions} />
-          <section className="kd-card" aria-label="Engine and hotkey configuration">
+          <section className="kd-card" aria-label="Hotkey configuration">
             <div className="kd-eyebrow" style={{ marginBottom: "8px" }}>
-              Local ASR Engine &amp; Hold Key
+              Dictation shortcut
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: "9px" }}>
+            {compositorShortcut ? (
+              <p>Wayland uses the keys set in your desktop. Open System Doctor for the Hyprland bindings or set a shortcut to <code>kaydence-ctl record toggle</code>.</p>
+            ) : <div style={{ display: "flex", flexDirection: "column", gap: "9px" }}>
               <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                 <span style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
-                  Offline speech model
-                </span>
-                <select
-                  className="kd-select"
-                  value={selectedModel}
-                  onChange={(e) => void onSelectModel(e.target.value)}
-                >
-                  {candidates.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.id} ({c.size_mb} MB · {c.runtime})
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <button
-                type="button"
-                className="kd-btn"
-                onClick={() => void onInstallLocalModel(selectedModel)}
-              >
-                Import local model…
-              </button>
-
-              <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                <span style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
-                  Global Dictation Key
+                  Preferred shortcut
                 </span>
                 <select
                   className="kd-select"
                   value={snapshot.settings.hotkey.primary_binding}
+                  disabled={settingsBusy}
                   onChange={(e) => void onChangeHotkeyBinding(e.target.value)}
                 >
                   {snapshot.settings.hotkey.primary_binding_options.map((opt) => (
@@ -274,6 +266,10 @@ export function HistorySettingsView({
                   ))}
                 </select>
               </label>
+              <p className="ls-quiet">
+                {activeShortcut === "Check shortcut" ? "Check the shortcut in System Doctor." : <>Active now · <b>{activeShortcut}</b></>}
+                {optionFallback && " Allow Accessibility in System Settings, then quit and reopen the app to try Right Option."}
+              </p>
 
               <div>
                 <span
@@ -290,6 +286,7 @@ export function HistorySettingsView({
                   <button
                     type="button"
                     aria-pressed={snapshot.settings.hotkey.mode === "push_to_talk"}
+                    disabled={settingsBusy}
                     onClick={() => void onChangeHotkeyMode("push_to_talk")}
                   >
                     Hold (Push-to-Talk)
@@ -297,13 +294,14 @@ export function HistorySettingsView({
                   <button
                     type="button"
                     aria-pressed={snapshot.settings.hotkey.mode === "toggle"}
+                    disabled={settingsBusy}
                     onClick={() => void onChangeHotkeyMode("toggle")}
                   >
                     Press-to-Toggle
                   </button>
                 </div>
               </div>
-            </div>
+            </div>}
           </section>
 
           <section className="kd-card" aria-label="Ephemeral WAL and privacy posture">

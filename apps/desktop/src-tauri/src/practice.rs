@@ -169,12 +169,13 @@ pub(super) fn begin_practice(
 pub(super) async fn finish_practice(
     window: tauri::WebviewWindow,
     handle: tauri::State<'_, HotkeyRuntimeHandle>,
+    state: tauri::State<'_, RuntimeSnapshot>,
     token: String,
     cancel: bool,
 ) -> Result<Option<PracticeResult>, String> {
     main_only(&window)?;
     let runtime = runtime(&handle)?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let mut r = runtime.lock().map_err(|_| "Recorder unavailable")?;
         let p = r
             .practice
@@ -186,7 +187,16 @@ pub(super) async fn finish_practice(
         p.finish(&mut *r.processor).map(Some)
     })
     .await
-    .map_err(|_| "Practice interrupted.")?
+    .map_err(|_| "Practice interrupted.")??;
+    apply_practice_proof(&state, &result);
+    Ok(result)
+}
+
+fn apply_practice_proof(state: &RuntimeSnapshot, result: &Option<PracticeResult>) {
+    // Practice has no delivery target. It proves microphone input only.
+    if result.is_some() {
+        state.mark_microphone_permission_ready();
+    }
 }
 
 #[tauri::command]
@@ -271,6 +281,21 @@ mod tests {
         assert!(!path.exists());
         assert!(!root.join("sessions").exists());
         assert!(!root.join("history.sqlite3").exists());
+        let state = RuntimeSnapshot::default();
+        apply_practice_proof(&state, &None);
+        assert!(
+            !state
+                .snapshot()
+                .settings
+                .first_run
+                .microphone_permission_ready
+        );
+        apply_practice_proof(&state, &Some(result));
+        let proof = state.snapshot().settings.first_run;
+        assert!(proof.microphone_permission_ready);
+        assert!(!proof.first_dictation_completed);
+        assert!(!proof.input_permission_ready);
+        assert!(!proof.ready_to_dictate());
         std::fs::remove_dir_all(root).unwrap();
     }
 

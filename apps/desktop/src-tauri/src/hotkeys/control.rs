@@ -177,11 +177,20 @@ pub fn classify_compositor_hotkey(
     }
 }
 
+pub fn is_wayland_session() -> bool {
+    cfg!(target_os = "linux")
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland")))
+}
+
 /// The live compositor-hotkey status for this session.
 pub fn compositor_hotkey_status() -> CompositorHotkey {
     #[cfg(target_os = "linux")]
     {
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let wayland = is_wayland_session();
+        if !wayland {
+            return CompositorHotkey::NotApplicable;
+        }
         let binds = crate::inject::hyprland::binds_json();
         classify_compositor_hotkey(
             wayland,
@@ -193,6 +202,15 @@ pub fn compositor_hotkey_status() -> CompositorHotkey {
     {
         CompositorHotkey::NotApplicable
     }
+}
+
+/// A compositor binding without the corresponding local server cannot work.
+/// An XWayland-only registration is never a substitute for either half.
+pub fn registration_problem(status: CompositorHotkey, socket_ready: bool) -> Option<String> {
+    if status != CompositorHotkey::NotApplicable && !socket_ready {
+        return Some("The desktop shortcut cannot reach this instance. Close any duplicate instance and check your session’s runtime directory.".into());
+    }
+    wayland_hotkey_guidance(status)
 }
 
 /// Plain-language guidance when a Wayland session has no working hotkey yet.
@@ -625,6 +643,11 @@ mod tests {
             .contains("record toggle"));
         assert_eq!(wayland_hotkey_guidance(Bound), None);
         assert_eq!(wayland_hotkey_guidance(NotApplicable), None);
+        assert!(registration_problem(Bound, false).is_some());
+        assert!(registration_problem(NotBound, true).is_some());
+        assert!(registration_problem(Unverifiable, true).is_some());
+        assert_eq!(registration_problem(Bound, true), None);
+        assert_eq!(registration_problem(NotApplicable, false), None);
     }
 
     #[test]

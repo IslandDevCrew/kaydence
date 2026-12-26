@@ -6,12 +6,15 @@ import { ConductorGateView } from "./views/ConductorGateView";
 import { DoctorView } from "./views/DoctorView";
 import { HistorySettingsView } from "./views/HistorySettingsView";
 import { MicrophoneBar } from "./components/MicrophoneBar";
+import { SpeechModel, type ModelAction } from "./components/SpeechModel";
+import { draftsAvailable, modelReady } from "./components/modelSetup";
 import { HomeView } from "./views/HomeView";
 import { useLexiconEditor } from "./components/useLexiconEditor";
 import { LexiconView } from "./views/LexiconView";
 import {
   detectRuntimeOs,
   discardHeldUtterance,
+  downloadModel,
   evaluateConductorProposal,
   exportHistoryItem,
   exportRedactedDiagnostics,
@@ -22,10 +25,12 @@ import {
   fetchPersonalLexicon,
   fetchRecentHistory,
   fetchSystemDoctorReport,
+  isTauriRuntime,
   loadHistoryAudio,
   openOsPermissionSettings,
   pickAndInstallModelArtifact,
   purgeAllHistory,
+  recheckModel,
   recordConductorDecision,
   recoverHeldUtterance,
   removeHistorySession,
@@ -80,7 +85,9 @@ export function App(): JSX.Element {
   const [auditLog, setAuditLog] = useState<ConductorAuditEntry[]>([]);
   const [activeAudio, setActiveAudio] = useState<HistoryAudioAsset | null>(null);
   const [historyNote, setHistoryNote] = useState<string | null>(null);
-  const [cleanupPending, setCleanupPending] = useState(false);
+  const [pending, setPending] = useState<ModelAction | "settings" | null>(null);
+  const settingsLock = useRef(false);
+  const doctorRequest = useRef(0);
 
   const [view, setView] = useState<ListeningView>(savedView);
   const [enabled, setEnabled] = useState(false);
@@ -143,39 +150,47 @@ export function App(): JSX.Element {
     }
   }, [themePref]);
 
-  const refreshAll = useCallback(async (skin: OsSkin) => {
+  const refreshDoctor = useCallback(async () => {
+    // The native report refreshes both permission and hotkey evidence. A
+    // slower response must not undo a successful practice check or rebind.
+    const request = ++doctorRequest.current;
+    const report = await fetchSystemDoctorReport(osSkin);
+    if (request === doctorRequest.current) setDoctor(report);
+  }, [osSkin]);
+
+  const refreshAll = useCallback(async () => {
     const sequence = lastEvent.current;
-    const [snap, cap, held, lex, doc, hist, audit] = await Promise.all([
+    const [snap, cap, held, lex, hist, audit] = await Promise.all([
       fetchAppSnapshot(),
       fetchCapsuleState(),
       fetchHeldUtterances(),
       fetchPersonalLexicon(),
-      fetchSystemDoctorReport(skin),
       fetchRecentHistory(8),
       fetchConductorAuditLog(),
     ]);
-    setSnapshot(snap);
+    setSnapshot(current => current ?? snap);
     if (sequence === lastEvent.current) setCapsule(cap);
     setHeldUtterances(held);
     setLexicon(lex);
-    setDoctor(doc);
     setHistorySessions(hist);
     setAuditLog(audit);
   }, []);
 
   useEffect(() => {
-    void refreshAll(osSkin).catch(() => setNotice("Could not load local desktop data."));
-  }, [osSkin, refreshAll]);
+    void refreshAll().catch(() => setNotice("Could not load local desktop data."));
+  }, [refreshAll]);
 
   // Subscribe to live Tauri session-state stream + auto-poll doctor on window focus
   useEffect(() => {
     let disposed = false;
+    void refreshDoctor();
     let unlisten: (() => void) | null = null;
     void subscribeSessionState((next) => {
       if (disposed) return;
       lastEvent.current++;
       setCapsule(next);
       if (next.state === "delivered" || next.state === "held" || next.state === "refused" || next.state === "error") {
+        void refreshDoctor();
         void fetchHeldUtterances().then(setHeldUtterances);
         void fetchRecentHistory(8).then(setHistorySessions);
       }
@@ -185,15 +200,16 @@ export function App(): JSX.Element {
     });
 
     const onWindowFocus = () => {
-      void fetchSystemDoctorReport(osSkin).then(setDoctor);
+      if (!settingsLock.current) void refreshDoctor();
     };
     window.addEventListener("focus", onWindowFocus);
     return () => {
       disposed = true;
+      doctorRequest.current++;
       unlisten?.();
       window.removeEventListener("focus", onWindowFocus);
     };
-  }, [osSkin]);
+  }, [refreshDoctor]);
 
   // Keyboard navigation: Alt+1..5 switches views, Alt+T cycles Dark/Light
   useEffect(() => {
@@ -213,43 +229,97 @@ export function App(): JSX.Element {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  async function handleRecoverHeld(id: string, copyOnly: boolean): Promise<void> {
+  async function handleRecoverHeld(id: string, action: "keep" | "copy" | "insert"): Promise<void> {
     try {
-      await recoverHeldUtterance(id, copyOnly);
-      setHeldUtterances(await fetchHeldUtterances());
-      setNotice(copyOnly ? "Copied to the clipboard." : "");
-      if (!copyOnly) setCapsule(await fetchCapsuleState());
-    } catch { setNotice("Recovery unavailable. Review held text or choose Copy."); }
+      await recoverHeldUtterance(id, action);
+      setNotice(action === "copy" ? "Copied to the clipboard." :
+        action === "keep" ? "Kept in memory until you discard it or quit." : "");
+    } catch {
+      setNotice(action === "keep" ? "This protected recording is no longer available." :
+        action === "copy" ? "Couldn’t copy. Check clipboard access." :
+          "Check the original app for the text before trying again. Review Held or History.");
+    } finally {
+      await refreshRecovery(action === "insert" ? id : null);
+    }
+  }
+
+  async function refreshRecovery(changed: string | null) {
+    const sequence = lastEvent.current;
+    const [held, latest, history] = await Promise.all([
+      fetchHeldUtterances(), fetchCapsuleState(), changed ? fetchRecentHistory(8) : null,
+    ]);
+    if (sequence === lastEvent.current) setCapsule(latest);
+    setHeldUtterances(held);
+    if (history) {
+      setHistorySessions(history);
+      setActiveAudio(current => current?.sessionId === changed ? null : current);
+    }
   }
 
   async function handleDiscardHeld(id: string): Promise<void> {
-    await discardHeldUtterance(id);
-    const updatedHeld = await fetchHeldUtterances();
-    setHeldUtterances(updatedHeld);
-    setCapsule({ state: "idle" });
+    try {
+      await discardHeldUtterance(id);
+      setNotice("");
+    } catch {
+      setNotice("Couldn’t discard this dictation. Check Held and try again.");
+    } finally {
+      await refreshRecovery(id);
+    }
   }
 
   async function handleKeepRefused(): Promise<void> {
-    if (capsule.utteranceId) await handleRecoverHeld(capsule.utteranceId, false);
+    if (capsule.utteranceId) await handleRecoverHeld(capsule.utteranceId, "keep");
   }
 
   async function handleDiscardRefused(): Promise<void> {
-    if (capsule.utteranceId) {
-      await discardHeldUtterance(capsule.utteranceId);
-      const updatedHeld = await fetchHeldUtterances();
-      setHeldUtterances(updatedHeld);
-    }
-    setCapsule({ state: "idle" });
+    if (capsule.utteranceId) await handleDiscardHeld(capsule.utteranceId);
   }
 
-  async function handleCleanupChange(dial: CleanupDial): Promise<void> {
-    setCleanupPending(true);
+  async function changeSetting(action: ModelAction | "settings",
+    update: () => Promise<AppSnapshot | null>, failure: string): Promise<void> {
+    if (settingsLock.current) return;
+    settingsLock.current = true;
+    setPending(action);
+    setNotice("");
     try {
-      const next = await updateCleanupDial(dial);
-      setSnapshot(next);
+      const next = await update();
+      if (next) {
+        setSnapshot(next);
+        if (action !== "settings" && modelReady(next.settings.first_run)) {
+          setNotice("Speech model ready. Try the microphone on Home.");
+        }
+      }
+    } catch {
+      setNotice(failure);
     } finally {
-      setCleanupPending(false);
+      settingsLock.current = false;
+      setPending(null);
+      void refreshDoctor();
     }
+  }
+
+  async function changeModel(action: ModelAction, id: string) {
+    if (!isTauriRuntime() || switching) return;
+    if ((action === "download" || action === "import") && id !== snapshot?.settings.first_run.selected_asr_model_id) return;
+    const stopDrafts = async () => !enabled || await enable(false);
+    const failure = {
+      select: "Couldn’t switch models. Finish dictation and choose an available model.",
+      import: "Import failed. Finish recording and choose a file that matches the listed checksum.",
+      download: "Download or verification failed. Check your connection, retry or import a local copy.",
+      check: "Couldn’t recheck the model. Finish recording and try again.",
+    };
+    await changeSetting(action, async () => {
+      if (action === "import") return pickAndInstallModelArtifact(id, stopDrafts);
+      if (!await stopDrafts()) return null;
+      if (action === "download") return downloadModel(id);
+      if (action === "select") return selectLocalAsrModel(id);
+      return recheckModel();
+    }, failure[action]);
+  }
+
+  function changeBinding(binding: string) {
+    return changeSetting("settings", () => updateHotkeyBinding(binding),
+      "Couldn’t register that shortcut. Finish recording or try another key in Settings.");
   }
 
   async function handleCycleHotkey(): Promise<void> {
@@ -258,8 +328,7 @@ export function App(): JSX.Element {
     if (!opts.length) return;
     const idx = opts.findIndex((o) => o.id === snapshot.settings.hotkey.primary_binding);
     const nextOpt = opts[(idx + 1) % opts.length];
-    const nextSnap = await updateHotkeyBinding(nextOpt.id);
-    setSnapshot(nextSnap);
+    await changeBinding(nextOpt.id);
   }
 
   if (!snapshot) {
@@ -278,10 +347,15 @@ export function App(): JSX.Element {
   const engineLabel =
     snapshot.settings.first_run.selected_asr_model_id ?? "No model selected";
   const firstRun = snapshot.settings.first_run;
-  const hotkeyDisplay = firstRun.hotkey_registered
-    ? formatHotkeyForOs(snapshot.settings.hotkey.primary_binding, osSkin)
+  const speechReady = modelReady(firstRun);
+  const activeDoctor = isTauriRuntime() ? doctor : null;
+  const hotkeyDisplay = (activeDoctor?.hotkeyRegistered ?? firstRun.hotkey_registered)
+    ? formatHotkeyForOs(activeDoctor?.defaultHotkey || snapshot.settings.hotkey.primary_binding, osSkin)
     : "Check shortcut";
   const toggle = snapshot.settings.hotkey.mode === "toggle";
+  const modelSetup = <SpeechModel setup={firstRun} home={activeSection === "home"}
+    busy={pending === "settings" ? null : pending} onAction={changeModel}
+    disabled={switching || !!pending || ["arming", "listening", "processing", "model_loading"].includes(capsule.state)} />;
 
   return (
     <div className="kd-shell" data-os={osSkin} data-pinned={Boolean(restore)}>
@@ -300,7 +374,7 @@ export function App(): JSX.Element {
       <div className="kd-stage">
         <CapsuleHud
           capsule={capsule}
-          hotkeyLabel={hotkeyDisplay}
+          hotkeyLabel={speechReady ? hotkeyDisplay : "Check shortcut"}
           view={view} enabled={enabled} pinned={Boolean(restore)} toggle={toggle}
           onPin={() => void pin()}
           onDismiss={() => setCapsule({ state: "idle" })}
@@ -318,12 +392,13 @@ export function App(): JSX.Element {
         {!restore && <main className="kd-content">
           {activeSection === "home" && (
             <HomeView
-              toolbar={<MicrophoneBar capsule={capsule} ready={firstRun.asr_runtime?.adapter_ready === true} />}
+              toolbar={<MicrophoneBar capsule={capsule} ready={speechReady} onSuccess={() => void refreshDoctor()} />}
+              modelSetup={modelSetup}
               cleanupDial={snapshot.settings.cleanup.default_dial}
-              cleanupPending={cleanupPending}
+              cleanupPending={!!pending}
               doctor={doctor}
-              modelReady={firstRun.asr_runtime?.adapter_ready === true}
-              shortcutError={firstRun.hotkey_registration_error}
+              modelReady={speechReady}
+              shortcutError={activeDoctor?.hotkeyRegistered ? null : firstRun.hotkey_registration_error}
               heldUtterances={heldUtterances}
               historySessions={historySessions}
               hotkeyDisplay={hotkeyDisplay}
@@ -331,13 +406,15 @@ export function App(): JSX.Element {
               editor={rules.editor}
               allowTeaching={["idle", "delivered", "held"].includes(capsule.state) && !doctor?.secureInputActive}
               onCycleHotkey={() => void handleCycleHotkey()}
-              onCleanupChange={(dial) => void handleCleanupChange(dial)}
-              onRecoverHeld={(id, copyOnly) => void handleRecoverHeld(id, copyOnly)}
+              onCleanupChange={(dial: CleanupDial) => void changeSetting("settings", () => updateCleanupDial(dial),
+                "Couldn’t change cleanup. Finish recording and try again.")}
+              onRecoverHeld={handleRecoverHeld}
               onDiscardHeld={(id) => void handleDiscardHeld(id)}
               onNavigate={setActiveSection}
             >
               <ListeningPanel view={view} change={v => void changeView(v)}
-                enabled={enabled} enable={v => void enable(v)} capsule={capsule} busy={switching} />
+                canPreview={draftsAvailable(firstRun)}
+                enabled={enabled} enable={v => void enable(v)} capsule={capsule} busy={switching || !!pending} />
             </HomeView>
           )}
 
@@ -349,9 +426,7 @@ export function App(): JSX.Element {
             <DoctorView
               doctor={doctor}
               osSkin={osSkin}
-              onRefreshDoctor={async () => {
-                setDoctor(await fetchSystemDoctorReport(osSkin));
-              }}
+              onRefreshDoctor={refreshDoctor}
               onOpenOsSettings={openOsPermissionSettings}
               onExportDiagnostics={() =>
                 exportRedactedDiagnostics(osSkin, snapshot.settings.cleanup.default_dial)
@@ -384,24 +459,15 @@ export function App(): JSX.Element {
               historyNote={historyNote}
               sessions={historySessions}
               snapshot={snapshot}
-              onSelectModel={async (modelId) => {
-                if (enabled && !(await enable(false))) return;
-                try { setSnapshot(await selectLocalAsrModel(modelId)); }
-                catch { setNotice("Could not switch model. Finish dictation and check the model file."); }
-              }}
-              onInstallLocalModel={async (modelId) => {
-                if (enabled && !(await enable(false))) return;
-                try {
-                  const next = await pickAndInstallModelArtifact(modelId);
-                  if (next) setSnapshot(next);
-                } catch { setNotice("Import failed. Choose the matching verified model file."); }
-              }}
-              onChangeHotkeyBinding={async (binding) => {
-                setSnapshot(await updateHotkeyBinding(binding));
-              }}
-              onChangeHotkeyMode={async (mode: HotkeyMode) => {
-                setSnapshot(await updateHotkeyMode(mode));
-              }}
+              modelSetup={modelSetup}
+              compositorShortcut={doctor?.hotkeyBackend === "linux_wayland_compositor_ctl_socket"}
+              activeShortcut={hotkeyDisplay}
+              optionFallback={osSkin === "mac" && !!activeDoctor?.hotkeyRegistered &&
+                snapshot.settings.hotkey.primary_binding === "RightAlt" && activeDoctor.defaultHotkey !== "RightAlt"}
+              settingsBusy={!!pending}
+              onChangeHotkeyBinding={changeBinding}
+              onChangeHotkeyMode={(mode: HotkeyMode) => changeSetting("settings", () => updateHotkeyMode(mode),
+                "Couldn’t change the shortcut mode. Finish recording and try again.")}
               onPlayAudio={async (sessionId) => {
                 const asset = await loadHistoryAudio(sessionId);
                 if (!asset) {

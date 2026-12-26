@@ -20,6 +20,8 @@ use std::{
 pub const HISTORY_DB_FILE: &str = "history.sqlite3";
 pub const SCHEMA_VERSION: i64 = 1;
 pub const EXPORTS_DIR: &str = "exports";
+#[cfg(desktop)]
+const RETRY_PENDING: &str = "Delivery unconfirmed. Check the destination before reusing this text.";
 /// Hard 24-hour audio retention ceiling for uninjected (`Held` / `Failed`) WAL files (D9).
 pub const MAX_HELD_AUDIO_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -40,6 +42,33 @@ pub enum HistoryError {
 pub struct HistoryStore {
     conn: Connection,
     path: Option<PathBuf>,
+}
+
+/// Only one GUI may recover recordings or arm a microphone for a data root.
+/// A separate, empty SQLite file uses the same cross-process locking as the
+/// history store without blocking its readers or leaving a stale PID on crash.
+#[cfg(desktop)]
+pub(crate) struct DesktopOwner {
+    _lock: std::sync::Mutex<Connection>,
+}
+
+#[cfg(desktop)]
+impl DesktopOwner {
+    pub(crate) fn acquire(root: &Path) -> Result<Self, HistoryError> {
+        crate::privacy_fs::ensure_private_app_data_root(root)?;
+        let path = root.canonicalize()?.join(".desktop-owner.sqlite3");
+        crate::privacy_fs::harden_existing_private_file(&path)?;
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        conn.execute_batch("BEGIN EXCLUSIVE")?;
+        crate::privacy_fs::harden_existing_private_file(&path)?;
+        Ok(Self {
+            _lock: std::sync::Mutex::new(conn),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -401,6 +430,79 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Commit the retry claim *before* asking another application to insert.
+    /// A second process, double click or restart must never repeat an
+    /// ambiguous side effect. The transcript remains readable in History.
+    #[cfg(desktop)]
+    pub(crate) fn claim_held_retry(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<HoldReason>, HistoryError> {
+        let Some(reason @ (HoldReason::FocusChanged | HoldReason::NoTarget)) = self
+            .get_session(id)?
+            .and_then(|session| session.held_reason)
+        else {
+            return Ok(None);
+        };
+        let claimed = self.conn.execute(
+            "UPDATE sessions SET held_reason_json = NULL, failed_stage_json = ?3,
+                 failed_error = ?4, updated_ms = ?5
+             WHERE session_id = ?1 AND held_reason_json = ?2
+               AND injected_method_json IS NULL AND failed_stage_json IS NULL",
+            params![
+                session_id_string(id),
+                serde_json::to_string(&reason)?,
+                serde_json::to_string(&Stage::Inject)?,
+                RETRY_PENDING,
+                now_ms()?
+            ],
+        )?;
+        Ok((claimed == 1).then_some(reason))
+    }
+
+    /// A definite refusal had no side effect. Return the same card to Held.
+    #[cfg(desktop)]
+    pub(crate) fn restore_held_retry(
+        &self,
+        id: SessionId,
+        reason: HoldReason,
+    ) -> Result<bool, HistoryError> {
+        let restored = self.conn.execute(
+            "UPDATE sessions SET held_reason_json = ?2, failed_stage_json = NULL,
+                 failed_error = NULL, updated_ms = ?3
+             WHERE session_id = ?1 AND failed_error = ?4 AND injected_method_json IS NULL",
+            params![
+                session_id_string(id),
+                serde_json::to_string(&reason)?,
+                now_ms()?,
+                RETRY_PENDING
+            ],
+        )?;
+        Ok(restored == 1)
+    }
+
+    /// If appending the Injected event failed after OS delivery, preserve
+    /// the confirmed result in the summary when the database permits it.
+    #[cfg(desktop)]
+    pub(crate) fn confirm_held_retry(
+        &self,
+        id: SessionId,
+        method: InjectMethod,
+    ) -> Result<(), HistoryError> {
+        self.conn.execute(
+            "UPDATE sessions SET injected_method_json = ?2, failed_stage_json = NULL,
+                 failed_error = NULL, updated_ms = ?3
+             WHERE session_id = ?1 AND failed_error = ?4 AND injected_method_json IS NULL",
+            params![
+                session_id_string(id),
+                serde_json::to_string(&method)?,
+                now_ms()?,
+                RETRY_PENDING
+            ],
+        )?;
+        Ok(())
+    }
+
     /// List recent `Held` sessions that have not yet been recovered/injected.
     pub fn list_held_sessions(&self, limit: usize) -> Result<Vec<HistorySession>, HistoryError> {
         let mut stmt = self.conn.prepare(
@@ -421,6 +523,7 @@ impl HistoryStore {
           LEFT JOIN session_events e ON e.session_id = s.session_id
               WHERE s.held_reason_json IS NOT NULL
                 AND s.injected_method_json IS NULL
+                AND s.failed_stage_json IS NULL
            GROUP BY s.session_id
            ORDER BY s.updated_ms DESC, s.session_id DESC
               LIMIT ?1",
@@ -475,11 +578,21 @@ impl HistoryStore {
             return Ok(false);
         }
 
+        let audio = SessionEvent::AudioPersisted {
+            id: session_id,
+            wal_path: wal_path.display().to_string(),
+        };
+        if self
+            .get_session(session_id)?
+            .is_some_and(|row| row.injected_method.is_some())
+        {
+            // A retained recording can outlive a failed AudioPersisted write.
+            // Restoring its link must never reclassify a sent session as failed.
+            self.record_event(&audio)?;
+            return Ok(true);
+        }
         self.record_events(&[
-            SessionEvent::AudioPersisted {
-                id: session_id,
-                wal_path: wal_path.display().to_string(),
-            },
+            audio,
             SessionEvent::Failed {
                 id: session_id,
                 stage: Stage::Capture,
@@ -1021,7 +1134,16 @@ fn remove_owned_dir_files_matching(
     let mut removed = 0usize;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if crate::privacy_fs::is_privacy_marker_file(&path) {
+        // This empty marker may be older than the protected WAV it excludes.
+        // Only the audio cleanup path can remove it after confirming erasure,
+        // even if a sweep or a full purge crashes partway through the directory.
+        let recovery_exclusion = child == "sessions"
+            && path.extension().and_then(|e| e.to_str()) == Some("erase-audio")
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| ulid::Ulid::from_string(s).is_ok());
+        if recovery_exclusion || crate::privacy_fs::is_privacy_marker_file(&path) {
             continue;
         }
         if should_remove(&path)? && remove_owned_file(&path)? {

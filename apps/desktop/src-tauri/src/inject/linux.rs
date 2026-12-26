@@ -20,7 +20,10 @@
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
 
-use super::{FieldKind, InjectError, InjectorCaps, KeystrokeChannel, TextInjector};
+use super::{
+    decide_secure, wayland_vk::VkError, FieldKind, InjectError, InjectorCaps, KeystrokeChannel,
+    PolicyDecision, TextInjector, UnknownFieldPolicy,
+};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -107,13 +110,16 @@ pub fn is_credential_prompt_comm(comm: &str) -> bool {
 
 fn has_credential_prompt_process(root_pid: u32) -> bool {
     let mut frontier = vec![root_pid];
-    for _depth in 0..3 {
+    for depth in 0..3 {
         let mut next = Vec::new();
         for pid in frontier {
             if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
                 if is_credential_prompt_comm(&comm) {
                     return true;
                 }
+            }
+            if depth == 2 {
+                continue;
             }
             let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
                 continue;
@@ -164,7 +170,7 @@ pub fn copy_text_to_clipboard(text: &str, _concealed: bool) -> Result<(), Inject
             }
         }
     }
-    Err(InjectError(
+    Err(InjectError::Message(
         "Linux clipboard helper unavailable (install wl-clipboard or xclip)".to_string(),
     ))
 }
@@ -418,6 +424,7 @@ async fn find_focused(
 pub struct LinuxTextInjector {
     keystroke: KeystrokeChannel,
     tracker: Option<&'static FocusCell>,
+    destination: Option<WindowPin>,
 }
 
 impl LinuxTextInjector {
@@ -433,18 +440,183 @@ impl LinuxTextInjector {
         Self {
             keystroke,
             tracker: focus_tracker(),
+            destination: None,
         }
     }
 
-    fn compositor_focus() -> CompositorFocus {
+    fn tracked(&self) -> Option<FocusObservation> {
+        self.tracker?.latest.lock().ok()?.as_ref().map(|t| t.obs)
+    }
+
+    fn lookup(&self, pid: u32) -> Option<FocusObservation> {
+        lookup_focused(self.tracker?, pid)
+    }
+}
+
+/// Pin the original window before connecting a keyboard. A lost Hyprland
+/// target cannot fall back to a compositor without a focus API.
+#[derive(Debug, PartialEq, Eq)]
+struct WindowPin {
+    address: Option<String>,
+    focus: CompositorFocus,
+}
+
+impl WindowPin {
+    fn current() -> Self {
         if !super::hyprland::detected() {
-            return CompositorFocus::Unavailable;
+            return Self {
+                address: None,
+                focus: CompositorFocus::Unavailable,
+            };
         }
-        match super::hyprland::active_window() {
-            Some(w) => CompositorFocus::Window { pid: w.pid },
-            None => CompositorFocus::NoWindow,
+        Self::from_hyprland(super::hyprland::active_window())
+    }
+
+    fn from_hyprland(active: Option<super::hyprland::ActiveWindow>) -> Self {
+        match active {
+            Some(w) => Self {
+                address: Some(w.address),
+                focus: CompositorFocus::Window { pid: w.pid },
+            },
+            None => Self {
+                address: None,
+                focus: CompositorFocus::NoWindow,
+            },
         }
     }
+
+    fn bound(
+        target: Option<&crate::events::AppRef>,
+        active: Option<super::hyprland::ActiveWindow>,
+    ) -> Self {
+        Self::from_hyprland(active.filter(|window| {
+            target.is_some_and(|app| {
+                !app.id.trim().is_empty()
+                    && app.id != crate::profiles::UNKNOWN_APP_ID
+                    && app.id == window.class
+            })
+        }))
+    }
+}
+
+/// First call runs after device setup and keymap settling. Only that call
+/// may search the accessibility tree. The result remains valid for this
+/// delivery while neither the tracked observation nor the window changes.
+fn batch_guard(
+    target: WindowPin,
+    policy: UnknownFieldPolicy,
+    mut current: impl FnMut() -> WindowPin,
+    mut tracked: impl FnMut() -> Option<FocusObservation>,
+    mut lookup: impl FnMut(u32) -> Option<FocusObservation>,
+    mut credential_prompt: impl FnMut(u32) -> bool,
+) -> impl FnMut() -> Result<(), InjectError> {
+    let mut first = true;
+    let mut fallback = None;
+    move || {
+        let before = tracked();
+        if before.is_some_and(|obs| obs.kind == FieldKind::Secure) {
+            return Err(InjectError::SecureField);
+        }
+        if first {
+            first = false;
+            if let Some(found) = lookup_pid(before, target.focus).and_then(&mut lookup) {
+                if found.kind == FieldKind::Secure {
+                    return Err(InjectError::SecureField);
+                }
+                fallback = Some((before, found));
+            }
+        }
+        let mut prompt = |focus| matches!(focus, CompositorFocus::Window { pid: Some(pid) } if credential_prompt(pid));
+        if prompt(target.focus) {
+            return Err(InjectError::SecureField);
+        }
+        // Check the actual address *after* the tree and process probes.
+        let window = current();
+        if window.focus != target.focus && prompt(window.focus) {
+            return Err(InjectError::SecureField);
+        }
+        let latest = tracked();
+        let observation = match fallback {
+            Some((original, found)) if before == original && latest == original => Some(found),
+            _ => {
+                fallback = None;
+                latest
+            }
+        };
+        match decide_secure(classify_focus(observation, window.focus), policy) {
+            PolicyDecision::Refuse(crate::events::HoldReason::SecureField) => {
+                Err(InjectError::SecureField)
+            }
+            PolicyDecision::Inject { .. }
+                if window == target && window.focus != CompositorFocus::NoWindow =>
+            {
+                Ok(())
+            }
+            _ => Err(InjectError::Unavailable),
+        }
+    }
+}
+
+/// The Wayland guard is boolean. Keep its typed refusal and combine it with
+/// the number of keys the compositor already received across all keymaps.
+fn guarded_wayland(
+    mut check: impl FnMut() -> Result<(), InjectError>,
+    send: impl FnOnce(&mut dyn FnMut() -> bool) -> Result<usize, VkError>,
+) -> Result<(), InjectError> {
+    let mut refusal = None;
+    let mut approved = false;
+    let result = send(&mut || {
+        refusal = check().err();
+        approved |= refusal.is_none();
+        refusal.is_none()
+    });
+    match result {
+        Ok(_) => Ok(()),
+        Err(VkError::FocusMoved { typed: 0, .. }) => {
+            Err(refusal.unwrap_or(InjectError::Unavailable))
+        }
+        Err(VkError::FocusMoved { .. }) if refusal == Some(InjectError::SecureField) => {
+            Err(InjectError::PartialSecureField)
+        }
+        Err(VkError::ModifiersHeld { typed: 0, .. }) => Err(InjectError::Unavailable),
+        Err(_) if !approved => Err(InjectError::Unavailable),
+        Err(error) => Err(InjectError::Message(error.to_string())),
+    }
+}
+
+fn guarded_uinput<K>(
+    text: &str,
+    mut check: impl FnMut() -> Result<(), InjectError>,
+    open: impl FnOnce() -> std::io::Result<K>,
+    mut send: impl FnMut(&mut K, &str) -> std::io::Result<usize>,
+) -> Result<(), InjectError> {
+    // Preflight the entire utterance. The uinput keymap is ASCII only.
+    if !text.is_ascii() || super::uinput::typable_count(text) != text.len() {
+        return Err(InjectError::Unavailable);
+    }
+    let mut kb = open().map_err(|_| InjectError::Unavailable)?;
+    let every = super::wayland_vk::GUARD_EVERY;
+    for typed in (0..text.len()).step_by(every) {
+        // The preflight guarantees that byte offsets are character boundaries.
+        let batch = &text[typed..text.len().min(typed + every)];
+        if let Err(err) = check() {
+            return Err(if typed == 0 {
+                err
+            } else {
+                err.after_partial_send()
+            });
+        }
+        let count =
+            send(&mut kb, batch).map_err(|err| InjectError::Message(format!("uinput: {err}")))?;
+        if count != batch.len() {
+            return Err(if typed == 0 && count == 0 {
+                InjectError::Unavailable
+            } else {
+                InjectError::Message("uinput delivery interrupted".into())
+            });
+        }
+    }
+    Ok(())
 }
 
 /// uinput is opt-in: it counts only when the user has already granted device
@@ -455,6 +627,12 @@ fn uinput_writable() -> bool {
 }
 
 impl TextInjector for LinuxTextInjector {
+    fn bind_destination(&mut self, target: Option<&crate::events::AppRef>) {
+        // Production delivery binds before the first blocking field lookup.
+        // An explicitly unverified target must never become an unbound send.
+        self.destination = Some(WindowPin::bound(target, super::hyprland::active_window()));
+    }
+
     fn caps(&self) -> InjectorCaps {
         InjectorCaps {
             native_text_insert: false,
@@ -464,7 +642,7 @@ impl TextInjector for LinuxTextInjector {
     }
 
     fn focused_field(&self) -> FieldKind {
-        let compositor = Self::compositor_focus();
+        let compositor = WindowPin::current().focus;
         if let CompositorFocus::Window {
             pid: Some(window_pid),
         } = compositor
@@ -473,67 +651,60 @@ impl TextInjector for LinuxTextInjector {
                 return FieldKind::Secure;
             }
         }
-        let observed = self.tracker.and_then(|tracker| {
-            tracker
-                .latest
-                .lock()
-                .ok()
-                .and_then(|slot| slot.as_ref().map(|t| t.obs))
-        });
+        let observed = self.tracked();
+        if observed.is_some_and(|obs| obs.kind == FieldKind::Secure) {
+            return FieldKind::Secure;
+        }
         // No event vouches for the focused window: ask its accessibility tree
         // directly (#8 — a password field focused before launch).
-        let obs = match (lookup_pid(observed, compositor), self.tracker) {
-            (Some(pid), Some(tracker)) => lookup_focused(tracker, pid).or(observed),
-            _ => observed,
+        let Some(pid) = lookup_pid(observed, compositor) else {
+            return classify_focus(observed, compositor);
         };
-        classify_focus(obs, compositor)
+        let found = self.lookup(pid);
+        // An event arriving during the lookup supersedes a stale result.
+        // A secure result from either source remains terminal.
+        let latest = self.tracked();
+        if found.is_some_and(|obs| obs.kind == FieldKind::Secure) {
+            return FieldKind::Secure;
+        }
+        classify_focus(if latest == observed { found } else { latest }, compositor)
     }
 
     fn insert_native(&mut self, _text: &str) -> Result<(), InjectError> {
-        Err(InjectError(
-            "AT-SPI native insert is detection-only on Linux (ADR-0013 amendment)".into(),
-        ))
+        Err(InjectError::Unavailable)
     }
 
     fn synth_text(&mut self, text: &str) -> Result<(), InjectError> {
+        self.synth_checked(text, UnknownFieldPolicy::Strict)
+    }
+
+    fn synth_checked(&mut self, text: &str, policy: UnknownFieldPolicy) -> Result<(), InjectError> {
+        if text.is_empty() {
+            return Err(InjectError::Unavailable);
+        }
+        // Direct injector self-tests have no application-level binding.
+        let target = self.destination.take().unwrap_or_else(WindowPin::current);
+        let check = batch_guard(
+            target,
+            policy,
+            WindowPin::current,
+            || self.tracked(),
+            |pid| self.lookup(pid),
+            has_credential_prompt_process,
+        );
         match self.keystroke {
             KeystrokeChannel::WaylandVirtualKeyboard => {
                 let mut kb = super::wayland_vk::VirtualKeyboard::connect()
-                    .map_err(|e| InjectError(e.to_string()))?;
-                // P9 during delivery: pin the window that holds focus now and
-                // stop typing the moment another one takes it (the text stays
-                // in history). Without compositor focus there is nothing to pin.
-                let target = super::hyprland::detected()
-                    .then(super::hyprland::active_window)
-                    .flatten()
-                    .map(|w| w.address);
-                let mut still_focused = || match &target {
-                    Some(address) => {
-                        super::hyprland::active_window().is_some_and(|w| &w.address == address)
-                    }
-                    None => true,
-                };
-                kb.type_text_guarded(text, &mut still_focused)
-                    .map(|_| ())
-                    .map_err(|e| InjectError(e.to_string()))
+                    .map_err(|_| InjectError::Unavailable)?;
+                guarded_wayland(check, |guard| kb.type_text_guarded(text, guard))
             }
-            KeystrokeChannel::LinuxUinput => {
-                let typable = super::uinput::typable_count(text);
-                let total = text.chars().count();
-                if typable != total {
-                    // Never deliver a partial sentence: hold it instead (the
-                    // text stays in history; the HUD offers copy).
-                    return Err(InjectError(format!(
-                        "uinput can type {typable} of {total} characters (US-QWERTY ASCII only)"
-                    )));
-                }
-                let mut kb = super::uinput::UinputKeyboard::open()
-                    .map_err(|e| InjectError(format!("uinput: {e}")))?;
-                kb.type_text(text)
-                    .map(|_| ())
-                    .map_err(|e| InjectError(format!("uinput: {e}")))
-            }
-            _ => Err(InjectError("no Linux keystroke channel available".into())),
+            KeystrokeChannel::LinuxUinput => guarded_uinput(
+                text,
+                check,
+                super::uinput::UinputKeyboard::open,
+                super::uinput::UinputKeyboard::type_text,
+            ),
+            _ => Err(InjectError::Unavailable),
         }
     }
 }
@@ -571,6 +742,209 @@ mod tests {
             kind,
             pid: Some(pid),
         })
+    }
+
+    fn window(address: &str) -> WindowPin {
+        WindowPin {
+            address: Some(address.into()),
+            focus: CompositorFocus::Window { pid: Some(42) },
+        }
+    }
+
+    #[test]
+    fn binding_rejects_another_application_before_the_field_lookup() {
+        let active = super::super::hyprland::parse_active_window(
+            r#"{"address":"A","class":"editor","pid":42}"#,
+        );
+        let mut target = active.as_ref().unwrap().app_ref().unwrap();
+        assert_eq!(WindowPin::bound(Some(&target), active.clone()), window("A"));
+        target.id = "mail".into();
+        assert_eq!(
+            WindowPin::bound(Some(&target), active).focus,
+            CompositorFocus::NoWindow
+        );
+    }
+
+    #[test]
+    fn missing_compositor_identity_cannot_reopen_a_bound_delivery() {
+        // No compositor API is distinct from an empty Hyprland workspace.
+        // Neither can replace a verified app, even for a lenient field policy.
+        let mut check = batch_guard(
+            WindowPin::bound(None, None),
+            UnknownFieldPolicy::Lenient,
+            || WindowPin {
+                address: None,
+                focus: CompositorFocus::Unavailable,
+            },
+            || obs(FieldKind::Editable, 42),
+            |_| None,
+            |_| false,
+        );
+        assert_eq!(check(), Err(InjectError::Unavailable));
+    }
+
+    #[test]
+    fn both_channels_stop_on_same_window_password_after_setup_or_first_batch() {
+        use std::cell::Cell;
+        for wayland in [true, false] {
+            for during_setup in [true, false] {
+                let field = Cell::new(FieldKind::Editable);
+                let check = batch_guard(
+                    window("A"),
+                    UnknownFieldPolicy::Lenient,
+                    || window("A"),
+                    || obs(field.get(), 42),
+                    |_| panic!("tracked field needs no lookup"),
+                    |_| false,
+                );
+                let setup = || {
+                    if during_setup {
+                        field.set(FieldKind::Secure);
+                    }
+                };
+                let mut typed = 0;
+                let result = if wayland {
+                    guarded_wayland(check, |ready| {
+                        setup();
+                        while typed < 8 {
+                            if !ready() {
+                                return Err(VkError::FocusMoved { typed, total: 8 });
+                            }
+                            typed += 4;
+                            field.set(FieldKind::Secure);
+                        }
+                        Ok(typed)
+                    })
+                } else {
+                    guarded_uinput(
+                        "abcdefgh",
+                        check,
+                        || {
+                            setup();
+                            Ok(())
+                        },
+                        |_, batch| {
+                            typed += batch.len();
+                            field.set(FieldKind::Secure);
+                            Ok(batch.len())
+                        },
+                    )
+                };
+                assert_eq!(typed, if during_setup { 0 } else { 4 });
+                assert_eq!(
+                    result,
+                    Err(if during_setup {
+                        InjectError::SecureField
+                    } else {
+                        InjectError::PartialSecureField
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_lookup_per_delivery_rechecks_credentials_and_live_tracker() {
+        use std::cell::Cell;
+        let latest = Cell::new(None);
+        let prompt = Cell::new(false);
+        let lookups = Cell::new(0);
+        let mut check = batch_guard(
+            window("A"),
+            UnknownFieldPolicy::Strict,
+            || window("A"),
+            || latest.get(),
+            |pid| {
+                lookups.set(lookups.get() + 1);
+                obs(FieldKind::Editable, pid)
+            },
+            |_| prompt.get(),
+        );
+        assert_eq!(check(), Ok(()));
+        assert_eq!(check(), Ok(()));
+        prompt.set(true);
+        assert_eq!(check(), Err(InjectError::SecureField));
+        prompt.set(false);
+        latest.set(obs(FieldKind::Secure, 7));
+        assert_eq!(check(), Err(InjectError::SecureField));
+        assert_eq!(lookups.get(), 1);
+    }
+
+    #[test]
+    fn final_check_respects_unknown_policy_and_original_window_after_lookup() {
+        for policy in [UnknownFieldPolicy::Lenient, UnknownFieldPolicy::Strict] {
+            let mut check = batch_guard(
+                window("A"),
+                policy,
+                || window("A"),
+                || None,
+                |_| None,
+                |_| false,
+            );
+            assert_eq!(
+                check(),
+                if policy == UnknownFieldPolicy::Strict {
+                    Err(InjectError::SecureField)
+                } else {
+                    Ok(())
+                }
+            );
+        }
+        let active = std::cell::Cell::new("A");
+        let mut check = batch_guard(
+            window("A"),
+            UnknownFieldPolicy::Lenient,
+            || window(active.get()),
+            || None,
+            |pid| {
+                active.set("B");
+                obs(FieldKind::Editable, pid)
+            },
+            |_| false,
+        );
+        assert_eq!(check(), Err(InjectError::Unavailable));
+    }
+
+    #[test]
+    fn definite_zero_send_errors_are_available_for_retry() {
+        for error in [
+            VkError::Keymap("untypable".into()),
+            VkError::Protocol("setup".into()),
+            VkError::ModifiersHeld {
+                modifiers: "ALT".into(),
+                typed: 0,
+                total: 8,
+            },
+        ] {
+            assert_eq!(
+                guarded_wayland(|| Ok(()), |_| Err(error)),
+                Err(InjectError::Unavailable)
+            );
+        }
+        for text in ["hello ✓", "abc"] {
+            let result = guarded_uinput(
+                text,
+                || panic!("no device"),
+                || {
+                    assert_eq!(text, "abc", "unsupported text must not open a keyboard");
+                    Err::<(), _>(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                },
+                |_, _| panic!("no device"),
+            );
+            assert_eq!(result, Err(InjectError::Unavailable));
+        }
+        let partial = guarded_wayland(
+            || Ok(()),
+            |ready| {
+                assert!(ready());
+                Err(VkError::ModifiersHeld {
+                    modifiers: "ALT".into(),
+                    typed: 4,
+                    total: 8,
+                })
+            },
+        );
+        assert!(matches!(partial, Err(InjectError::Message(_))));
     }
 
     #[test]

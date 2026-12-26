@@ -136,11 +136,27 @@ pub fn open_private_rw_create(path: &Path) -> io::Result<File> {
 }
 
 /// Read a private file through a distinct handle without following a symlink.
-#[cfg(desktop)]
 pub(crate) fn open_private_read(path: &Path) -> io::Result<File> {
-    reject_symlink_if_exists(path)?;
+    open_private_existing(path, false)
+}
+
+/// Reopen for repair with the same symlink protections, never creating or
+/// truncating the file before its contents have been checked.
+pub(crate) fn open_private_rw_existing(path: &Path) -> io::Result<File> {
+    open_private_existing(path, true)
+}
+
+fn open_private_existing(path: &Path, writable: bool) -> io::Result<File> {
+    // Reject symlinks and special files, including FIFOs that would block a
+    // read-only open during orphan recovery.
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular private file: {}", path.display()),
+        ));
+    }
     let mut opts = OpenOptions::new();
-    opts.read(true);
+    opts.read(true).write(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -502,6 +518,27 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(dir.join(CACHEDIR_TAG_FILE).exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_open_neither_creates_nor_truncates_private_files() {
+        let dir = temp_dir("repair");
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(
+            open_private_read(&dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let path = dir.join("sample.wav");
+        assert_eq!(
+            open_private_rw_existing(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        write_private_file(&path, b"original").unwrap();
+        let mut file = open_private_rw_existing(&path).unwrap();
+        file.write_all(b"O").unwrap();
+        drop(file);
+        assert_eq!(fs::read(path).unwrap(), b"Original");
         let _ = fs::remove_dir_all(&dir);
     }
 

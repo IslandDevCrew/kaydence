@@ -24,6 +24,7 @@ pub struct SystemDoctorReport {
     pub fallback_hotkey: String,
     pub microphone_granted: bool,
     pub accessibility_granted: bool,
+    pub delivery_observed: bool,
     pub secure_input_active: bool,
     pub ephemeral_wal_enabled: bool,
     pub notes: Vec<String>,
@@ -75,23 +76,19 @@ pub fn build_system_doctor_report(
     let arch = std::env::consts::ARCH.to_string();
     let first_run = &snapshot.settings.first_run;
 
-    let base_accessibility_granted = first_run
-        .permission_requirements
-        .iter()
-        .find(|req| req.id == "accessibility")
-        .map(|req| req.state == FirstRunPermissionState::Ready)
-        .unwrap_or_else(|| !cfg!(target_os = "macos"));
     #[cfg(target_os = "macos")]
     let (accessibility_granted, effective_secure_input) = {
         let tcc = crate::hotkeys::macos::preflight_tcc();
         (
-            base_accessibility_granted || tcc.accessibility_trusted,
+            tcc.accessibility_trusted,
             secure_input_active || tcc.secure_input_active,
         )
     };
     #[cfg(not(target_os = "macos"))]
-    let (accessibility_granted, effective_secure_input) =
-        (base_accessibility_granted, secure_input_active);
+    let (accessibility_granted, effective_secure_input) = (
+        focus_permission_proven(&os, &first_run.permission_requirements),
+        secure_input_active,
+    );
 
     let microphone_granted = first_run.microphone_permission_ready
         || first_run
@@ -101,6 +98,11 @@ pub fn build_system_doctor_report(
             .is_some_and(|req| req.state == FirstRunPermissionState::Ready);
 
     let (hotkey_backend, fallback_hotkey, mut notes) = platform_hotkey_doctor_notes(snapshot);
+    let default_hotkey = if hotkey_backend == "linux_wayland_compositor_ctl_socket" {
+        "your desktop shortcut".to_string()
+    } else {
+        snapshot.settings.hotkey.primary_binding.clone()
+    };
     if effective_secure_input {
         notes.push(
             "macOS Secure Event Input is currently active (e.g. a Terminal password prompt or password manager); dictation injection will fail closed into a 15-second transient refusal buffer."
@@ -114,16 +116,32 @@ pub fn build_system_doctor_report(
     SystemDoctorReport {
         os,
         arch,
-        default_hotkey: snapshot.settings.hotkey.primary_binding.clone(),
+        default_hotkey,
         hotkey_registered: first_run.hotkey_registered,
         hotkey_backend,
         fallback_hotkey,
         microphone_granted,
         accessibility_granted,
+        delivery_observed: first_run.delivery_observed,
         secure_input_active: effective_secure_input,
         ephemeral_wal_enabled: snapshot.settings.privacy.ephemeral_wal_enabled,
         notes,
     }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn focus_permission_proven(
+    os: &str,
+    requirements: &[crate::settings::FirstRunPermissionRequirement],
+) -> bool {
+    let id = match os {
+        "windows" => "uia_focus",
+        "linux" => "accessibility_bus",
+        _ => return false,
+    };
+    requirements
+        .iter()
+        .any(|row| row.id == id && row.state == FirstRunPermissionState::Ready)
 }
 
 pub fn build_redacted_diagnostics_bundle(
@@ -284,29 +302,41 @@ fn platform_hotkey_doctor_notes(snapshot: &AppSnapshot) -> (String, String, Vec<
         }
     }
     #[cfg(not(target_os = "macos"))]
-    if cfg!(target_os = "windows") {
+    desktop_hotkey_notes(
+        std::env::consts::OS,
+        primary,
+        crate::hotkeys::control::is_wayland_session(),
+    )
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn desktop_hotkey_notes(os: &str, primary: &str, wayland: bool) -> (String, String, Vec<String>) {
+    if os == "windows" && primary == crate::settings::DEFAULT_HOTKEY_BINDING {
         (
             "windows_raw_input_wm_input".to_string(),
             "Control+Space".to_string(),
-            vec![format!(
-                "Primary binding: {primary} via Win32 Raw Input listener (ADR-0022)."
-            )],
+            vec!["Right Alt uses Windows Raw Input. If you use AltGr for typing, try Control+Space instead.".into()],
         )
-    } else if cfg!(target_os = "linux") {
+    } else if os == "linux" && wayland {
         let ctl = crate::hotkeys::control::ctl_command();
         (
             "linux_wayland_compositor_ctl_socket".to_string(),
-            "F10 (compositor bind)".to_string(),
-            vec![format!(
-                "Wayland compositors bind `{ctl} record start` / `{ctl} record stop` over $XDG_RUNTIME_DIR/{}/control.sock (ADR-0023).",
-                APP_NAME.to_lowercase()
-            )],
+            format!("{ctl} record toggle"),
+            vec![
+                "Wayland shortcuts are set in your desktop. The supplied Hyprland bindings use F10 to hold and Super+Alt+D to toggle.".into(),
+                format!("With the app running, check the local connection using {ctl} record status."),
+            ],
         )
     } else {
         (
             "global_shortcut_plugin".to_string(),
-            "Control+Space".to_string(),
-            vec![format!("Primary binding: {primary}")],
+            if primary == "Control+Space" {
+                "F13"
+            } else {
+                "Control+Space"
+            }
+            .into(),
+            vec![format!("{primary} uses the system shortcut service.")],
         )
     }
 }
@@ -322,6 +352,43 @@ fn current_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_native_modifier_from_standard_shortcuts_and_wayland() {
+        assert_eq!(
+            desktop_hotkey_notes("windows", "RightAlt", false).0,
+            "windows_raw_input_wm_input"
+        );
+        assert_eq!(
+            desktop_hotkey_notes("windows", "F13", false).0,
+            "global_shortcut_plugin"
+        );
+        assert_eq!(
+            desktop_hotkey_notes("linux", "F13", false).0,
+            "global_shortcut_plugin"
+        );
+        assert_eq!(
+            desktop_hotkey_notes("linux", "F13", true).0,
+            "linux_wayland_compositor_ctl_socket"
+        );
+    }
+
+    #[test]
+    fn focus_checks_need_the_matching_platform_proof() {
+        let mut rows = crate::settings::first_run_permission_requirements();
+        for os in ["windows", "linux"] {
+            assert!(!focus_permission_proven(os, &[]));
+            assert!(!focus_permission_proven(os, &rows));
+        }
+        let row = &mut rows[0];
+        row.state = FirstRunPermissionState::Ready;
+        row.id = "uia_focus".into();
+        assert!(focus_permission_proven("windows", &rows));
+        assert!(!focus_permission_proven("linux", &rows));
+        rows[0].id = "accessibility_bus".into();
+        assert!(focus_permission_proven("linux", &rows));
+        assert!(!focus_permission_proven("windows", &rows));
+    }
 
     #[test]
     fn scrub_sensitive_text_redacts_home_paths_and_emails() {

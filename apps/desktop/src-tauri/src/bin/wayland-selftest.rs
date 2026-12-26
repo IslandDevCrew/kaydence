@@ -140,19 +140,21 @@ mod linux {
             std::thread::sleep(Duration::from_millis(80));
             focus_window(&thief);
         });
-        let result = injector.synth_text(text);
+        // The focus-steal fixture deliberately uses clients opaque to AT-SPI.
+        let result =
+            injector.synth_checked(text, kaydence_lib::inject::UnknownFieldPolicy::Lenient);
         let _ = stealer.join();
         std::thread::sleep(CLIENT_SETTLE);
         if let Some(prev) = previous {
             focus_window(&prev);
         }
         match result {
-            Err(e) if e.0.contains("focus moved during delivery") => {
-                println!("[steal] STOPPED: {}", e.0);
+            Err(e) if e.to_string().contains("focus moved during delivery") => {
+                println!("[steal] STOPPED: {e}");
                 0
             }
             Err(e) => {
-                eprintln!("[steal] unexpected error: {}", e.0);
+                eprintln!("[steal] unexpected error: {e}");
                 1
             }
             Ok(()) => {

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Modal } from "../components/Modal";
+import { HeldCards } from "../components/HeldCards";
 import { LexiconForm, type RuleEditor } from "../components/LexiconForm";
 import type { CleanupDial, HeldUtteranceDto, HistorySession, NavSection, SystemDoctorReport } from "../types/ipc";
 
@@ -21,54 +22,48 @@ interface Props {
   editor: RuleEditor;
   allowTeaching: boolean;
   toolbar?: ReactNode;
+  modelSetup: ReactNode;
   onCycleHotkey: () => void;
   onCleanupChange: (dial: CleanupDial) => void;
-  onRecoverHeld: (id: string, copyOnly: boolean) => void;
+  onRecoverHeld: (id: string, action: "copy" | "insert") => Promise<void>;
   onDiscardHeld: (id: string) => void;
   onNavigate: (section: NavSection) => void;
   children: ReactNode;
 }
 
 export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shortcutError, heldUtterances,
-  historySessions, hotkeyDisplay, toggle, editor, allowTeaching, toolbar, onCycleHotkey, onCleanupChange,
+  historySessions, hotkeyDisplay, toggle, editor, allowTeaching, toolbar, modelSetup, onCycleHotkey, onCleanupChange,
   onRecoverHeld, onDiscardHeld, onNavigate, children }: Props): JSX.Element {
   const [copy, setCopy] = useState("");
   const [teaching, teach] = useState<{ id: string; opener: HTMLButtonElement } | null>(null);
   const latest = historySessions.find(s => s.injected_method && !s.failure && !s.held_reason);
   const text = latest?.clean_text ?? latest?.raw_text;
   const canTeach = allowTeaching && editor.enabled && Boolean(text);
+  const desktopShortcut = doctor?.hotkeyBackend === "linux_wayland_compositor_ctl_socket";
+  const useDeliveryCheck = doctor?.os === "linux" || doctor?.os === "windows";
   if (teaching && (!canTeach || latest?.id !== teaching.id)) teach(null);
   const checks = [
     ["Speech model", modelReady],
     ["Microphone", doctor?.microphoneGranted],
-    ["Text access", doctor?.accessibilityGranted],
+    useDeliveryCheck ? ["Text delivery", doctor?.deliveryObserved] as const : ["Text access", doctor?.accessibilityGranted] as const,
     ["Shortcut", doctor?.hotkeyRegistered],
   ] as const;
   const ready = checks.every(([, ok]) => ok) && !doctor?.secureInputActive;
   return (
     <div className="ls-home">
-      <section className="kd-home-hero" aria-label="Dictation readiness">
+      {!modelReady ? modelSetup : <section className="kd-home-hero" aria-label="Dictation readiness">
         <div>
-          <h1>{hotkeyDisplay === "Check shortcut" ? "Check your shortcut." :
+          <h1>{hotkeyDisplay === "Check shortcut" ? "Check your shortcut." : desktopShortcut ? "Use your desktop shortcut." :
             <>{toggle ? "Press" : "Hold"} {hotkeyDisplay} and speak.</>}</h1>
-          <p>{shortcutError || <>{toggle ? "Press again" : "Release"} to insert the final text. Drafts can change.</>}</p>
+          <p>{shortcutError || (desktopShortcut ? "The supplied Hyprland keys are F10 for hold and Super+Alt+D for toggle." : <>{toggle ? "Press again" : "Release"} to insert the final text. Drafts can change.</>)}</p>
         </div>
-        <button type="button" className="kd-keycap" onClick={onCycleHotkey} title="Change shortcut">
-          <strong>{hotkeyDisplay}</strong><span>Change key</span>
+        <button type="button" className="kd-keycap" disabled={cleanupPending} onClick={desktopShortcut ? () => onNavigate("doctor") : onCycleHotkey} title={desktopShortcut ? "Shortcut setup" : "Change shortcut"}>
+          <strong>{desktopShortcut ? "Wayland" : hotkeyDisplay}</strong><span>{desktopShortcut ? "Shortcut setup" : "Change key"}</span>
         </button>
-      </section>
-      {toolbar}
-      {heldUtterances.map(held => (
-        <section key={held.id} className="kd-held-drawer" aria-label="Held dictation">
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <strong>Held · {held.reason.replaceAll("_", " ")}</strong>
-            <div className="kd-truncate">{held.text}</div>
-          </div>
-          <button className="kd-btn" onClick={() => onRecoverHeld(held.id, false)}>Retry insert</button>
-          <button className="kd-btn" onClick={() => onRecoverHeld(held.id, true)}>Copy</button>
-          <button className="kd-btn" onClick={() => onDiscardHeld(held.id)}>Discard</button>
-        </section>
-      ))}
+      </section>}
+      {modelReady && toolbar}
+      <HeldCards entries={heldUtterances} onRecover={onRecoverHeld}
+        onDiscard={onDiscardHeld} allowRetry={allowTeaching} />
       <div className="ls-layout">
         {children}
         <div className="ls-inspector">
@@ -89,7 +84,7 @@ export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shor
             {checks.map(([name, ok]) => (
               <div key={name} className="ls-check"><span>{name}</span>
                 <button className="ls-link" data-ready={Boolean(ok)} onClick={() => onNavigate(name === "Speech model" ? "history" : "doctor")}>
-                  {ok ? "✓ Ready" : "Check →"}</button></div>
+                  {ok ? (name === "Text delivery" ? "✓ Sent" : "✓ Ready") : "Check →"}</button></div>
             ))}
             {doctor?.secureInputActive && <p>Protected input is active.</p>}
           </section>

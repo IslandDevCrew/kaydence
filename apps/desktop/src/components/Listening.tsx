@@ -149,9 +149,10 @@ function Rehearsal({ view }: { view: ListeningView }): JSX.Element {
   );
 }
 
-export function ListeningPanel({ view, change, enabled, enable, capsule, busy }: {
+export function ListeningPanel({ view, change, enabled, enable, capsule, busy, canPreview }: {
   view: ListeningView; change: (v: ListeningView) => void;
   enabled: boolean; enable: (value: boolean) => void; capsule: CapsuleStateSnapshot; busy: boolean;
+  canPreview: boolean;
 }): JSX.Element {
   const active = ["arming","listening","processing","refused"].includes(capsule.state);
   return (
@@ -159,9 +160,9 @@ export function ListeningPanel({ view, change, enabled, enable, capsule, busy }:
       <div className="ls-top">
         <span className="kd-eyebrow">Listening view</span>
         {isTauriRuntime() ? <label className="ls-live">
-          <input type="checkbox" checked={enabled} disabled={active || busy || view === "compact"}
+          <input type="checkbox" checked={enabled} disabled={active || busy || view === "compact" || !canPreview}
             onChange={e => enable(e.target.checked)} />
-          Live drafts · this window
+          {canPreview ? "Live drafts · this window" : "Live drafts need Whisper Base"}
         </label> : <span className="ls-quiet">Sample playback</span>}
       </div>
       <div className="ls-modes" role="group" aria-label="Listening style">

@@ -22,7 +22,9 @@ function discard(token: string) {
   });
 }
 
-export function MicrophoneBar({ capsule, ready }: { capsule: CapsuleStateSnapshot; ready: boolean }) {
+export function MicrophoneBar({ capsule, ready, onSuccess }: {
+  capsule: CapsuleStateSnapshot; ready: boolean; onSuccess: () => void;
+}) {
   const native = isTauriRuntime();
   const [practice, setPractice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -89,6 +91,7 @@ export function MicrophoneBar({ capsule, ready }: { capsule: CapsuleStateSnapsho
         session.current = "";
         setPractice("");
         const pair = await invoke<Result | null>("finish_practice", { token: practice, cancel });
+        if (pair) onSuccess();
         if (request === generation.current) setResult(pair);
       } else {
         const id = await invoke<string>("begin_practice");
