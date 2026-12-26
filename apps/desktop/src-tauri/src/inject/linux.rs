@@ -425,6 +425,7 @@ pub struct LinuxTextInjector {
     keystroke: KeystrokeChannel,
     tracker: Option<&'static FocusCell>,
     destination: Option<WindowPin>,
+    unverified: std::cell::Cell<bool>,
 }
 
 impl LinuxTextInjector {
@@ -441,6 +442,7 @@ impl LinuxTextInjector {
             keystroke,
             tracker: focus_tracker(),
             destination: None,
+            unverified: std::cell::Cell::new(false),
         }
     }
 
@@ -455,13 +457,31 @@ impl LinuxTextInjector {
 
 /// Pin the original window before connecting a keyboard. A lost Hyprland
 /// target cannot fall back to a compositor without a focus API.
-#[derive(Debug, PartialEq, Eq)]
-struct WindowPin {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WindowPin {
     address: Option<String>,
     focus: CompositorFocus,
 }
 
 impl WindowPin {
+    pub(super) fn capture() -> Option<Self> {
+        let pin = Self::current();
+        if pin
+            .address
+            .as_deref()
+            .is_some_and(|addr| !addr.is_empty() && addr != "0x0")
+            && matches!(pin.focus, CompositorFocus::Window {pid: Some(pid)} if pid > 0)
+        {
+            Some(pin)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn matches_current(&self) -> bool {
+        Self::capture().as_ref() == Some(self)
+    }
+
     fn current() -> Self {
         if !super::hyprland::detected() {
             return Self {
@@ -509,6 +529,7 @@ fn batch_guard(
     mut tracked: impl FnMut() -> Option<FocusObservation>,
     mut lookup: impl FnMut(u32) -> Option<FocusObservation>,
     mut credential_prompt: impl FnMut(u32) -> bool,
+    mut note_unverified: impl FnMut(),
 ) -> impl FnMut() -> Result<(), InjectError> {
     let mut first = true;
     let mut fallback = None;
@@ -547,9 +568,12 @@ fn batch_guard(
             PolicyDecision::Refuse(crate::events::HoldReason::SecureField) => {
                 Err(InjectError::SecureField)
             }
-            PolicyDecision::Inject { .. }
+            PolicyDecision::Inject { verified }
                 if window == target && window.focus != CompositorFocus::NoWindow =>
             {
+                if !verified {
+                    note_unverified();
+                }
                 Ok(())
             }
             _ => Err(InjectError::Unavailable),
@@ -627,10 +651,26 @@ fn uinput_writable() -> bool {
 }
 
 impl TextInjector for LinuxTextInjector {
-    fn bind_destination(&mut self, target: Option<&crate::events::AppRef>) {
+    fn take_unverified_focus(&self) -> bool {
+        self.unverified.replace(false)
+    }
+
+    fn capture_window(&self) -> super::WindowBinding {
+        super::WindowBinding::capture()
+    }
+
+    fn bind_destination(
+        &mut self,
+        target: Option<&crate::events::AppRef>,
+        window: &super::WindowBinding,
+    ) {
         // Production delivery binds before the first blocking field lookup.
         // An explicitly unverified target must never become an unbound send.
-        self.destination = Some(WindowPin::bound(target, super::hyprland::active_window()));
+        let current = WindowPin::bound(target, super::hyprland::active_window());
+        self.destination = Some(match &window.native {
+            Some(original) if *original == current => original.clone(),
+            _ => WindowPin::from_hyprland(None),
+        });
     }
 
     fn caps(&self) -> InjectorCaps {
@@ -691,6 +731,7 @@ impl TextInjector for LinuxTextInjector {
             || self.tracked(),
             |pid| self.lookup(pid),
             has_credential_prompt_process,
+            || self.unverified.set(true),
         );
         match self.keystroke {
             KeystrokeChannel::WaylandVirtualKeyboard => {
@@ -779,6 +820,7 @@ mod tests {
             || obs(FieldKind::Editable, 42),
             |_| None,
             |_| false,
+            || {},
         );
         assert_eq!(check(), Err(InjectError::Unavailable));
     }
@@ -796,6 +838,7 @@ mod tests {
                     || obs(field.get(), 42),
                     |_| panic!("tracked field needs no lookup"),
                     |_| false,
+                    || {},
                 );
                 let setup = || {
                     if during_setup {
@@ -859,6 +902,7 @@ mod tests {
                 obs(FieldKind::Editable, pid)
             },
             |_| prompt.get(),
+            || {},
         );
         assert_eq!(check(), Ok(()));
         assert_eq!(check(), Ok(()));
@@ -873,6 +917,7 @@ mod tests {
     #[test]
     fn final_check_respects_unknown_policy_and_original_window_after_lookup() {
         for policy in [UnknownFieldPolicy::Lenient, UnknownFieldPolicy::Strict] {
+            let warned = std::cell::Cell::new(false);
             let mut check = batch_guard(
                 window("A"),
                 policy,
@@ -880,6 +925,7 @@ mod tests {
                 || None,
                 |_| None,
                 |_| false,
+                || warned.set(true),
             );
             assert_eq!(
                 check(),
@@ -889,6 +935,7 @@ mod tests {
                     Ok(())
                 }
             );
+            assert_eq!(warned.get(), policy == UnknownFieldPolicy::Lenient);
         }
         let active = std::cell::Cell::new("A");
         let mut check = batch_guard(
@@ -901,6 +948,7 @@ mod tests {
                 obs(FieldKind::Editable, pid)
             },
             |_| false,
+            || {},
         );
         assert_eq!(check(), Err(InjectError::Unavailable));
     }

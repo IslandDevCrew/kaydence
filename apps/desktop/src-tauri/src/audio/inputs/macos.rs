@@ -143,6 +143,7 @@ mod tests {
     fn input_menu_and_choice_resolve_without_configuring_streams() {
         let inputs = enumerate().unwrap();
         assert!(!inputs.is_empty());
+        assert!(super::super::diagnostic_count() > 0);
         for choice in inputs {
             assert!(super::super::available(&choice));
         }

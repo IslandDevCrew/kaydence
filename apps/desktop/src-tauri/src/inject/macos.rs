@@ -65,6 +65,9 @@ extern "C" {
     #[link_name = "AXIsProcessTrusted"]
     fn ax_is_process_trusted() -> Boolean;
 
+    #[link_name = "AXUIElementGetTypeID"]
+    fn axui_element_get_type_id() -> CFTypeID;
+
     #[link_name = "AXUIElementCreateSystemWide"]
     fn axui_element_create_system_wide() -> AXUIElementRef;
 
@@ -215,8 +218,16 @@ pub fn platform_permission_proofs() -> Vec<PlatformPermissionProof> {
 }
 
 impl TextInjector for MacOsTextInjector {
-    fn bind_destination(&mut self, target: Option<&crate::events::AppRef>) {
-        self.destination.bind(target);
+    fn capture_window(&self) -> super::WindowBinding {
+        super::WindowBinding::capture()
+    }
+
+    fn bind_destination(
+        &mut self,
+        target: Option<&crate::events::AppRef>,
+        window: &super::WindowBinding,
+    ) {
+        self.destination.bind(target, window);
     }
 
     fn caps(&self) -> InjectorCaps {
@@ -611,6 +622,9 @@ fn classify_ax_focus(role: Option<&str>, subrole: Option<&str>) -> FieldKind {
 
     FieldKind::NoTarget
 }
+
+mod window;
+pub(super) use window::WindowPin;
 
 fn focused_ax_element() -> Option<FocusedAxElement> {
     let system = unsafe { axui_element_create_system_wide() };

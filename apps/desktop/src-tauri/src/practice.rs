@@ -246,12 +246,16 @@ pub(super) fn begin_practice(
     let p = Practice::begin(guard.recorder.practice_recorder(dir))?;
     let token = p.token.clone();
     let expected = token.clone();
+    let cutoff = p.recorder.input_cutoff();
     let weak = Arc::downgrade(&runtime);
     // Never leave a microphone running if the webview is suspended.
     std::thread::Builder::new()
         .name("mic-check-timeout".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(30));
+            if let Some(gate) = cutoff {
+                gate.close();
+            }
             if let Some(runtime) = weak.upgrade() {
                 if let Ok(mut guard) = runtime.lock() {
                     if guard.practice.as_ref().is_some_and(|p| p.token == expected) {

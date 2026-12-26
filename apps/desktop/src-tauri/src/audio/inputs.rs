@@ -88,6 +88,23 @@ pub(crate) fn enumerate() -> Result<Vec<Endpoint>, String> {
     Ok(devices.filter_map(|device| endpoint(&device)).collect())
 }
 
+/// Diagnostics return only a count. Avoid CPAL's input stream probe on
+/// macOS here just as in the chooser. Other platforms count all routes,
+/// including routes offered only through System default.
+pub(crate) fn diagnostic_count() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        enumerate().map(|inputs| inputs.len()).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cpal::default_host()
+            .input_devices()
+            .map(|devices| devices.count())
+            .unwrap_or(0)
+    }
+}
+
 fn resolve_with<T>(
     selected: Option<&Endpoint>,
     default: impl FnOnce() -> Option<T>,

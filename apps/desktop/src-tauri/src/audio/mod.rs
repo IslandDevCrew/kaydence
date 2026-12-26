@@ -122,9 +122,38 @@ pub struct MicStatus {
     pub dropped_input_samples: u64,
 }
 
+/// One-way gate for a single recording. The deadline worker needs neither
+/// the recorder lock nor the decoder to close the producer. A stale timer
+/// cannot affect the next capture, including on the same physical device.
+#[derive(Clone)]
+pub(crate) struct InputCutoff {
+    started: Instant,
+    end_ms: Arc<AtomicU64>,
+}
+
+impl Default for InputCutoff {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            end_ms: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+}
+
+impl InputCutoff {
+    pub(crate) fn close(&self) {
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        self.end_ms.fetch_min(elapsed, Ordering::AcqRel);
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.end_ms.load(Ordering::Acquire) != u64::MAX
+    }
+}
+
 struct MicMonitor {
+    cutoff: InputCutoff,
     device: String,
-    start: Instant,
     // Even epochs listen, odd epochs mute. A complete pause/resume between
     // callbacks must still force a new timestamp boundary on the next packet.
     epoch: AtomicU64,
@@ -139,7 +168,7 @@ impl MicMonitor {
     fn new(device: String) -> Self {
         Self {
             device,
-            start: Instant::now(),
+            cutoff: InputCutoff::default(),
             epoch: AtomicU64::new(0),
             received_epoch: AtomicU64::new(u64::MAX),
             speech_epoch: AtomicU64::new(u64::MAX),
@@ -150,10 +179,13 @@ impl MicMonitor {
     }
 
     fn elapsed_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
+        self.cutoff.started.elapsed().as_millis() as u64
     }
 
     fn observe_stall(&self, now: u64) -> bool {
+        // A slow focus query after the tail cannot create a false stall.
+        // A real interruption just before closure must still block delivery.
+        let now = now.min(self.cutoff.end_ms.load(Ordering::Acquire));
         let stalled = self.epoch.load(Ordering::Acquire) & 1 == 0
             && now.saturating_sub(self.last_packet_ms.load(Ordering::Acquire)) >= MIC_STALL_MS;
         if stalled {
@@ -211,7 +243,7 @@ impl PacketGate {
         producer: &mut HeapProd<f32>,
     ) {
         let epoch = monitor.epoch.load(Ordering::Acquire);
-        if !data.is_empty() && self.allows(epoch, timestamp) {
+        if !data.is_empty() && !monitor.cutoff.closed() && self.allows(epoch, timestamp) {
             monitor.received_epoch.store(epoch, Ordering::Release);
             push_interleaved_mono(data, channels, producer, &monitor.dropped);
         }
@@ -459,6 +491,16 @@ impl WalCaptureRuntime {
         match &self.active.as_ref()?.input {
             ActiveCaptureInput::Mic(mic) => Some(&mic.monitor),
             ActiveCaptureInput::WalOnly(_) => None,
+        }
+    }
+
+    pub(crate) fn input_cutoff(&self) -> Option<InputCutoff> {
+        self.monitor().map(|mic| mic.cutoff.clone())
+    }
+
+    pub(crate) fn close_input(&self) {
+        if let Some(monitor) = self.monitor() {
+            monitor.cutoff.close();
         }
     }
 
@@ -1147,6 +1189,14 @@ mod tests {
         monitor.set_paused(false); // even if no callback saw the muted state
         feed(0.9, 7, 9);
         feed(0.75, 10, 11);
+        // A late driver packet cannot revive an ended recording, even
+        // when the UI toggles pause while a final focus probe is blocked.
+        monitor.cutoff.close();
+        feed(0.9, 11, 12);
+        monitor.set_paused(true);
+        monitor.set_paused(false);
+        feed(0.9, 12, 13);
+        feed(0.9, 14, 15);
         assert_eq!(monitor.status().dropped_input_samples, 0);
 
         let writer = spawn_drain_thread(
@@ -1189,6 +1239,15 @@ mod tests {
         assert!(!monitor.status().received);
         assert!(monitor.observe_stall(monitor.elapsed_ms() + MIC_STALL_MS));
         assert!(monitor.status().fault); // retained even if packets resume
+    }
+
+    #[test]
+    fn last_packet_is_checked_against_the_input_cutoff_even_after_a_long_lookup() {
+        for (end, lost) in [(MIC_STALL_MS - 1, false), (MIC_STALL_MS, true)] {
+            let monitor = MicMonitor::new("fixture".into());
+            monitor.cutoff.end_ms.store(end, Ordering::Release);
+            assert_eq!(monitor.observe_stall(MIC_STALL_MS * 3), lost);
+        }
     }
 
     #[test]

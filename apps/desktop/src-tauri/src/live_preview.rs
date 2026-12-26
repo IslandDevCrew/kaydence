@@ -38,6 +38,7 @@ pub(super) fn supported(status: &FirstRunAsrRuntimeStatus) -> bool {
 struct Request {
     id: SessionId,
     bound: FocusTarget,
+    window: inject::CaptureWindow,
     wal: PathBuf,
 }
 
@@ -48,6 +49,7 @@ struct Grant {
     pending: Option<Request>,
     // A revoked preview must not revoke a secure verdict for this capture.
     secure_session: Option<SessionId>,
+    protection_failed: Option<SessionId>,
 }
 
 #[derive(Default, Debug)]
@@ -70,11 +72,14 @@ impl Preview {
         enabled
     }
 
-    pub(super) fn stop(&self) -> Option<SessionId> {
+    pub(super) fn stop(&self) -> (Option<SessionId>, bool) {
         let mut grant = self.grant.lock().unwrap_or_else(|e| e.into_inner());
         grant.active = None;
         grant.pending = None;
-        grant.secure_session.take()
+        (
+            grant.secure_session.take(),
+            grant.protection_failed.take().is_some(),
+        )
     }
 
     // Capture and preview share the start verdict, including when drafts
@@ -83,12 +88,13 @@ impl Preview {
         &self,
         id: SessionId,
         target: &SessionTarget,
+        window: &inject::CaptureWindow,
         dir: &Path,
         injector: &dyn TextInjector,
     ) -> FieldKind {
         let field = injector.focused_field();
         let bound = focus_target(target);
-        if !bound.verified || field != FieldKind::Editable {
+        if !window.observe() || !bound.verified || field != FieldKind::Editable {
             return field;
         }
         if let Ok(mut grant) = self.grant.lock() {
@@ -97,6 +103,7 @@ impl Preview {
                 grant.pending = Some(Request {
                     id,
                     bound,
+                    window: window.clone(),
                     wal: dir.join(format!("{}.wav", id.0)),
                 });
             }
@@ -119,12 +126,13 @@ impl Preview {
             if !job
                 .wal
                 .parent()
-                .is_some_and(|dir| super::exclude_from_recovery(dir, job.id))
+                .is_some_and(|dir| super::protect_active_recording(dir, job.id))
             {
-                eprintln!("Could not mark private recording for cleanup");
+                grant.protection_failed = Some(job.id);
+                grant.active = None;
             }
         }
-        field == FieldKind::Editable
+        job.window.observe() && field == FieldKind::Editable
     }
 
     fn active(&self, id: SessionId) -> bool {
@@ -193,6 +201,7 @@ pub(super) fn launch<R: tauri::Runtime>(app: &tauri::AppHandle<R>, snap: &Capsul
             };
             let mut resolver = profiles::platform_target_resolver();
             let inspector = inject::platform_injector();
+            let id = job.id;
             run(
                 preview,
                 job,
@@ -203,6 +212,29 @@ pub(super) fn launch<R: tauri::Runtime>(app: &tauri::AppHandle<R>, snap: &Capsul
                     let _ = app.emit_to(MAIN_WINDOW_LABEL, SESSION_STATE_EVENT, draft);
                 },
             );
+            // Do not acquire the runtime while holding the preview grant.
+            // stop() on the release path performs the same protection check.
+            if preview
+                .grant
+                .lock()
+                .is_ok_and(|g| g.protection_failed == Some(id))
+            {
+                let runtime = app
+                    .state::<super::HotkeyRuntimeHandle>()
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(runtime) = runtime {
+                    let aborted = runtime
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .abort_private_capture(id);
+                    if aborted {
+                        super::emit_capsule_state(&app, &store.snapshot(super::any_unix_ms()));
+                    }
+                }
+            }
         });
 }
 
@@ -247,9 +279,12 @@ fn run(
     let mut seen = 0;
     let mut safe = || {
         let current = focus_target(&resolver.resolve_session_target());
-        // A password field in a different application is still a refusal.
+        // Preserve a mismatch even if the original window returns before
+        // the field probe. A password in another app is still a refusal.
+        if inject::verify_focus_binding(&job.bound, &current).is_err() {
+            job.window.invalidate();
+        }
         preview.editable(&job, inspector)
-            && inject::verify_focus_binding(&job.bound, &current).is_ok()
     };
     // Checking after every read and decode makes a failed focus check final
     // for this capture, even if the user switches back to the original app.

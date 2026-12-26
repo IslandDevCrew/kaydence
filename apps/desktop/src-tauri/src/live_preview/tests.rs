@@ -66,28 +66,38 @@ impl AsrEngine for Scripted {
     }
 }
 
+fn test_window() -> inject::CaptureWindow {
+    inject::CaptureWindow::new(inject::WindowBinding::test_window())
+}
+
 #[test]
 fn grant_refuses_unknown_apps_and_fields_and_does_not_revive_after_stop() {
     let p = Preview::default();
     let id = SessionId(Ulid::new());
     let dir = Path::new(".");
     let allowed = Inspector(FieldKind::Editable);
-    p.arm(id, &editor(), dir, &allowed);
+    p.arm(id, &editor(), &test_window(), dir, &allowed);
     assert!(!p.active(id));
     p.set_enabled(true);
     let mut unknown = editor();
     unknown.source = TargetSource::Unknown;
-    p.arm(id, &unknown, dir, &allowed);
+    p.arm(id, &unknown, &test_window(), dir, &allowed);
     assert!(!p.active(id));
     for field in [FieldKind::Secure, FieldKind::Unknown, FieldKind::NoTarget] {
-        p.arm(id, &editor(), dir, &Inspector(field));
+        p.arm(id, &editor(), &test_window(), dir, &Inspector(field));
         assert!(!p.active(id));
     }
-    p.arm(id, &editor(), dir, &allowed);
+    p.arm(id, &editor(), &test_window(), dir, &allowed);
     assert!(p.active(id));
     p.stop();
     p.publish(id, || panic!("post-release event"));
-    p.arm(SessionId(Ulid::new()), &editor(), dir, &allowed);
+    p.arm(
+        SessionId(Ulid::new()),
+        &editor(),
+        &test_window(),
+        dir,
+        &allowed,
+    );
     p.publish(id, || panic!("cross-session event"));
     p.set_enabled(false);
     p.set_enabled(true);
@@ -107,7 +117,9 @@ fn replay(
     let store = CapsuleStateStore::default();
     let inspector = Inspector(FieldKind::Editable);
     store.preview.set_enabled(true);
-    store.preview.arm(id, &editor(), &dir, &inspector);
+    store
+        .preview
+        .arm(id, &editor(), &test_window(), &dir, &inspector);
     let job = store.preview.grant.lock().unwrap().pending.take().unwrap();
     let mut drafts = vec![];
     run(

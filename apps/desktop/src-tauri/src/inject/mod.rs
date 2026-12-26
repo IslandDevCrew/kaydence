@@ -301,16 +301,130 @@ impl InjectError {
     }
 }
 
+// A native window is scoped to this process lifetime. Never serialize it,
+// look up a window title or include a platform identifier in diagnostics.
+#[cfg(target_os = "linux")]
+use linux::WindowPin;
+#[cfg(target_os = "macos")]
+use macos::WindowPin;
+#[cfg(target_os = "windows")]
+use windows::WindowPin;
+
+#[derive(Clone, Default)]
+pub struct WindowBinding {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    native: Option<WindowPin>,
+    #[cfg(test)]
+    fixture: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl std::fmt::Debug for WindowBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WindowBinding(..)")
+    }
+}
+
+impl WindowBinding {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    fn capture() -> Self {
+        Self {
+            native: WindowPin::capture(),
+            #[cfg(test)]
+            fixture: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_window() -> Self {
+        Self {
+            fixture: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            ))),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_current(&self, current: bool) {
+        self.fixture
+            .as_ref()
+            .unwrap()
+            .store(current, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        #[cfg(test)]
+        if self.fixture.is_some() {
+            return true;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            self.native.is_some()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn matches_current(&self) -> bool {
+        #[cfg(test)]
+        if let Some(current) = &self.fixture {
+            return current.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            self.native.as_ref().is_some_and(WindowPin::matches_current)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
+    }
+}
+
+/// Once a mismatch is observed, only a fresh, explicit Held retry may send.
+/// Clones used by the preview worker share the same monotonic latch.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CaptureWindow {
+    pub original: WindowBinding,
+    moved: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CaptureWindow {
+    pub fn new(original: WindowBinding) -> Self {
+        Self {
+            original,
+            ..Self::default()
+        }
+    }
+
+    pub fn invalidate(&self) {
+        self.moved.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn observe(&self) -> bool {
+        if !self.original.matches_current() {
+            self.invalidate();
+        }
+        !self.moved.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Self-test commands can exercise a backend directly. The desktop always
 /// binds a specific app before first delivery and both kinds of Held retry.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[derive(Default, Debug)]
-struct Destination(Option<String>);
+struct Destination {
+    app: Option<String>,
+    window: WindowBinding,
+}
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 impl Destination {
-    fn bind(&mut self, target: Option<&AppRef>) {
-        self.0 = Some(target.map(|t| t.id.clone()).unwrap_or_default());
+    fn bind(&mut self, target: Option<&AppRef>, window: &WindowBinding) {
+        self.window = window.clone();
+        self.app = Some(target.map(|t| t.id.clone()).unwrap_or_default());
     }
 
     fn verify(&self) -> Result<(), InjectError> {
@@ -319,12 +433,13 @@ impl Destination {
     }
 
     fn check_with(&self, current: impl FnOnce() -> Option<AppRef>) -> Result<(), InjectError> {
-        let Some(bound) = self.0.as_deref() else {
+        let Some(bound) = self.app.as_deref() else {
             return Ok(());
         };
         if !bound.trim().is_empty()
             && bound != crate::profiles::UNKNOWN_APP_ID
             && current().is_some_and(|app| app.id == bound)
+            && self.window.matches_current()
         {
             Ok(())
         } else {
@@ -392,9 +507,19 @@ pub fn outcome_event(id: SessionId, result: Result<InjectMethod, InjectFailure>)
 /// (policy → selection → fallback) is the free functions above so it is tested
 /// without any backend.
 pub trait TextInjector {
-    /// Bind the verified app before a delivery attempt. Native backends
+    /// Capture before opening the microphone. Adapters without trustworthy
+    /// window identity fail closed in the desktop capture path.
+    fn capture_window(&self) -> WindowBinding {
+        WindowBinding::default()
+    }
+    /// Bind the verified app and original window before a delivery attempt. Native backends
     /// recheck it after blocking probes and before every synthetic batch.
-    fn bind_destination(&mut self, _target: Option<&AppRef>) {}
+    fn bind_destination(&mut self, _target: Option<&AppRef>, _window: &WindowBinding) {}
+    /// Drain uncertainty observed by late capability or keystroke probes.
+    /// Checked for each send, including when a later probe becomes editable.
+    fn take_unverified_focus(&self) -> bool {
+        false
+    }
     fn caps(&self) -> InjectorCaps;
     /// An adapter that probes focus during capability selection must report
     /// secure focus here. An empty capability set loses the reason.
@@ -444,6 +569,7 @@ where
 pub(crate) struct DeliveryAttempt {
     pub event: SessionEvent,
     pub uncertain: bool,
+    pub verified: bool,
 }
 
 pub(crate) fn delivery_attempt<I: TextInjector + ?Sized>(
@@ -454,9 +580,12 @@ pub(crate) fn delivery_attempt<I: TextInjector + ?Sized>(
     prefer_clipboard: bool,
 ) -> DeliveryAttempt {
     let mut uncertain = false;
+    let _ = injector.take_unverified_focus();
+    let mut verified = false;
     let event = match decide_secure(injector.focused_field(), unknown_policy) {
         PolicyDecision::Refuse(reason) => outcome_event(id, Err(InjectFailure::Held(reason))),
-        PolicyDecision::Inject { .. } => {
+        PolicyDecision::Inject { verified: initial } => {
+            verified = initial;
             let result = injector
                 .checked_caps(unknown_policy)
                 .and_then(|caps| match select_plan(caps, prefer_clipboard) {
@@ -486,7 +615,12 @@ pub(crate) fn delivery_attempt<I: TextInjector + ?Sized>(
             outcome_event(id, result)
         }
     };
-    DeliveryAttempt { event, uncertain }
+    verified &= !injector.take_unverified_focus();
+    DeliveryAttempt {
+        event,
+        uncertain,
+        verified,
+    }
 }
 
 /// Placeholder backend used until ADR-0013's per-OS implementations land. It
@@ -624,7 +758,14 @@ mod tests {
             name: name.to_string(),
         };
         let mut destination = Destination::default();
-        destination.bind(Some(&app("editor")));
+        let window = WindowBinding::test_window();
+        destination.bind(Some(&app("editor")), &window);
+        window.set_current(false);
+        assert_eq!(
+            destination.check_with(|| Some(app("editor"))),
+            Err(InjectError::Unavailable)
+        );
+        window.set_current(true);
         assert!(destination.check_with(|| Some(app("editor"))).is_ok());
         let moved = destination.check_with(|| Some(app("mail")));
         assert_eq!(moved, Err(InjectError::Unavailable));
@@ -636,7 +777,7 @@ mod tests {
             destination.check_with(|| None),
             Err(InjectError::Unavailable)
         );
-        destination.bind(None);
+        destination.bind(None, &window);
         assert_eq!(
             destination.check_with(|| Some(app("editor"))),
             Err(InjectError::Unavailable)

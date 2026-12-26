@@ -213,11 +213,24 @@ fn element_pattern<T: Interface>(element: &IUIAutomationElement, pattern_id: i32
 #[derive(Debug, Default)]
 pub struct WindowsTextInjector {
     destination: super::Destination,
+    unverified: std::cell::Cell<bool>,
 }
 
 impl TextInjector for WindowsTextInjector {
-    fn bind_destination(&mut self, target: Option<&crate::events::AppRef>) {
-        self.destination.bind(target);
+    fn take_unverified_focus(&self) -> bool {
+        self.unverified.replace(false)
+    }
+
+    fn capture_window(&self) -> super::WindowBinding {
+        super::WindowBinding::capture()
+    }
+
+    fn bind_destination(
+        &mut self,
+        target: Option<&crate::events::AppRef>,
+        window: &super::WindowBinding,
+    ) {
+        self.destination.bind(target, window);
     }
 
     fn caps(&self) -> InjectorCaps {
@@ -246,11 +259,14 @@ impl TextInjector for WindowsTextInjector {
             FocusProbe::Unavailable(_) if policy == super::UnknownFieldPolicy::Strict => {
                 return Err(InjectError::SecureField);
             }
-            FocusProbe::Unavailable(_) => InjectorCaps {
-                native_text_insert: false,
-                keystroke: KeystrokeChannel::WindowsSendInput,
-                clipboard: true,
-            },
+            FocusProbe::Unavailable(_) => {
+                self.unverified.set(true);
+                InjectorCaps {
+                    native_text_insert: false,
+                    keystroke: KeystrokeChannel::WindowsSendInput,
+                    clipboard: true,
+                }
+            }
             FocusProbe::NoFocus => InjectorCaps::NONE,
         })
     }
@@ -306,6 +322,7 @@ impl TextInjector for WindowsTextInjector {
             &normalize_newlines_for_keystrokes(text),
             policy,
             &self.destination,
+            &self.unverified,
         )
     }
 
@@ -318,11 +335,11 @@ impl TextInjector for WindowsTextInjector {
         text: &str,
         policy: super::UnknownFieldPolicy,
     ) -> Result<(), InjectError> {
-        guard_send(probe_focus(), policy, false)?;
+        guard_send(probe_focus(), policy, false, &self.unverified)?;
         self.destination.verify()?;
         let mut clipboard = WindowsClipboard::default();
         clipboard_paste(&mut clipboard, text, || {
-            guard_send(probe_focus(), policy, false)?;
+            guard_send(probe_focus(), policy, false, &self.unverified)?;
             self.destination.verify()?;
             send_ctrl_v()?;
             // Let the target's message loop consume the paste before restore.
@@ -338,10 +355,14 @@ fn guard_send(
     probe: FocusProbe,
     policy: super::UnknownFieldPolicy,
     started: bool,
+    unverified: &std::cell::Cell<bool>,
 ) -> Result<(), InjectError> {
     let result = match probe {
         FocusProbe::Focused { facts, .. } => require_editable(&facts),
-        FocusProbe::Unavailable(_) if policy == super::UnknownFieldPolicy::Lenient => Ok(()),
+        FocusProbe::Unavailable(_) if policy == super::UnknownFieldPolicy::Lenient => {
+            unverified.set(true);
+            Ok(())
+        }
         FocusProbe::Unavailable(_) => Err(InjectError::SecureField),
         FocusProbe::NoFocus => Err(InjectError::Unavailable),
     };
@@ -443,6 +464,7 @@ fn send_unicode_text(
     text: &str,
     policy: super::UnknownFieldPolicy,
     destination: &super::Destination,
+    unverified: &std::cell::Cell<bool>,
 ) -> Result<(), InjectError> {
     let units: Vec<u16> = text.encode_utf16().collect();
     for (idx, chunk) in units.chunks(SENDINPUT_CHUNK / 2).enumerate() {
@@ -455,7 +477,7 @@ fn send_unicode_text(
                 ]
             })
             .collect();
-        guard_send(probe_focus(), policy, idx > 0)?;
+        guard_send(probe_focus(), policy, idx > 0, unverified)?;
         destination
             .verify()
             .and_then(|()| send_inputs(&inputs))
@@ -717,6 +739,34 @@ pub fn foreground_app() -> Option<AppRef> {
     })
 }
 
+/// Only compare this value. Never call through a handle saved at key-down.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct WindowPin {
+    handle: usize,
+    pid: u32,
+}
+
+impl WindowPin {
+    pub(super) fn capture() -> Option<Self> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0;
+        if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0 || pid == 0 {
+            return None;
+        }
+        Some(Self {
+            handle: hwnd.0 as usize,
+            pid,
+        })
+    }
+
+    pub(super) fn matches_current(&self) -> bool {
+        Self::capture().as_ref() == Some(self)
+    }
+}
+
 fn window_process_image(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
     if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0 || pid == 0 {
@@ -745,22 +795,25 @@ mod tests {
     #[test]
     fn strict_policy_applies_to_every_batch_and_paste_even_after_capability_selection() {
         use super::super::UnknownFieldPolicy::{Lenient, Strict};
+        let warned = std::cell::Cell::new(false);
         let down = || FocusProbe::Unavailable("UIA offline".into());
         assert_eq!(
-            guard_send(down(), Strict, false),
+            guard_send(down(), Strict, false, &warned),
             Err(InjectError::SecureField)
         );
         assert_eq!(
-            guard_send(down(), Strict, true),
+            guard_send(down(), Strict, true, &warned),
             Err(InjectError::PartialSecureField)
         );
-        assert!(guard_send(down(), Lenient, false).is_ok());
+        assert!(!warned.get());
+        assert!(guard_send(down(), Lenient, false, &warned).is_ok());
+        assert!(warned.get());
         assert_eq!(
-            guard_send(FocusProbe::NoFocus, Lenient, false),
+            guard_send(FocusProbe::NoFocus, Lenient, false, &warned),
             Err(InjectError::Unavailable)
         );
         assert!(matches!(
-            guard_send(FocusProbe::NoFocus, Strict, true),
+            guard_send(FocusProbe::NoFocus, Strict, true, &warned),
             Err(InjectError::Message(_))
         ));
     }

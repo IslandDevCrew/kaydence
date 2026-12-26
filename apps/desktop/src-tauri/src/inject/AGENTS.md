@@ -6,6 +6,17 @@ Getting final text into the focused control: macOS Accessibility API insertion
 (SendInput fallback), the shared clipboard fallback (snapshot → set → paste →
 restore ≤200 ms), secure-field detection/refusal, focus-binding.
 
+### Desktop window guard
+
+Keep a window identity only in memory. Capture at key-down, latch a
+mismatch across preview, release and final recognition, and compare again
+before each native batch. A missing identity or changed destination cannot
+authorize automatic delivery. Keep retries bounded to the original live
+window. Known protected fields always win. Unknown fields follow ADR-0013
+inside a verified window. If any successful batch used the lenient fallback,
+the HUD must warn even when a later probe succeeds. Desktop delivery never
+falls back to an unbound backend. Keep direct injector self-tests isolated.
+
 ## Does not own
 Choosing the text (upstream), app identification for profiles (profiles/ —
 though we share the frontmost-window plumbing via a common helper).
