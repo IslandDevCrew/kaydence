@@ -24,7 +24,9 @@ Transcription (engine/), deciding when to record (hotkeys/), retention policy (h
 6. Input selection is local to this app run. Enumerate choices only on
    request. Keep CPAL IDs in the recorder process. A selected endpoint
    that disappears must never fall back to another microphone. Practice
-   and dictation must use the same selection.
+   and dictation must use the same selection. On macOS, read input stream
+   metadata without asking CPAL for configurations or a description until
+   capture. Those queries can configure audio I/O before a user records.
 
 ## Conventions
 Sample format normalized to f32 mono 16 kHz at this module's boundary; ring

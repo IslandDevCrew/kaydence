@@ -6,6 +6,9 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Endpoint {
     id: cpal::DeviceId,
@@ -15,6 +18,7 @@ pub(crate) struct Endpoint {
 // Only offer explicitly named ALSA hardware. Default/Pulse/PipeWire routes
 // can follow a new input without changing their name. Numeric card indices
 // can be reused after a hot-plug. System default remains an explicit choice.
+#[cfg(any(test, not(target_os = "macos")))]
 fn named_alsa_hardware(id: &str) -> bool {
     let Some((card, device)) = id
         .strip_prefix("hw:CARD=")
@@ -40,12 +44,14 @@ fn display_label(id: &str, name: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn described(device: &cpal::Device) -> Option<Endpoint> {
     let id = device.id().ok()?;
     let label = display_label(&id.1, device.description().ok()?.name())?;
     Some(Endpoint { id, label })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn endpoint(device: &cpal::Device) -> Option<Endpoint> {
     let result = described(device)?;
     if result.id.0.name() == "Alsa" && !named_alsa_hardware(&result.id.1) {
@@ -63,6 +69,18 @@ pub(super) fn status_label(device: &cpal::Device, selected: Option<&Endpoint>) -
         .unwrap_or_else(|| "System default".into())
 }
 
+#[cfg(target_os = "macos")]
+use endpoint as described;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::enumerate;
+
+#[cfg(target_os = "macos")]
+fn endpoint(device: &cpal::Device) -> Option<Endpoint> {
+    let id = device.id().ok()?;
+    enumerate().ok()?.into_iter().find(|source| source.id == id)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn enumerate() -> Result<Vec<Endpoint>, String> {
     let devices = cpal::default_host()
         .input_devices()
@@ -94,14 +112,21 @@ pub(super) fn resolve(selected: Option<&Endpoint>) -> Result<cpal::Device, Captu
         selected,
         || host.default_input_device(),
         |id| {
-            host.device_by_id(id)
-                .filter(|device| device.supports_input())
+            let device = host.device_by_id(id)?;
+            #[cfg(not(target_os = "macos"))]
+            if !device.supports_input() {
+                return None;
+            }
+            Some(device)
         },
         endpoint,
     )
 }
 
 pub(crate) fn available(choice: &Endpoint) -> bool {
+    #[cfg(target_os = "macos")]
+    return resolve(Some(choice)).is_ok();
+    #[cfg(not(target_os = "macos"))]
     resolve(Some(choice)).is_ok_and(|device| super::choose_input_config(&device).is_ok())
 }
 
