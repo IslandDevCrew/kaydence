@@ -344,9 +344,11 @@ jobs:
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof == true
         shell: pwsh
         run: |
-          ./scripts/windows-webview-proof.ps1 `
+          # Run the managed UIA client on a dedicated MTA thread.
+          powershell.exe -NoLogo -NoProfile -NonInteractive -Mta -File ./scripts/windows-webview-proof.ps1 `
             -ExecutablePath "target\release\kaydence.exe" `
             -OutputDirectory "target\windows-webview-proof"
+          exit $LASTEXITCODE
       - name: upload Windows native WebView proof
         if: always() && runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof == true
         uses: actions/upload-artifact@v4
