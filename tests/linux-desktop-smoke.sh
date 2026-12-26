@@ -19,7 +19,7 @@ fi
 # Popen retains ownership of the exact child until it is reaped. Never look up
 # or signal a process by name, a saved PID, or an inherited control socket.
 exec /usr/bin/python3 -I - "$1" <<'PY'
-import os, signal, stat, subprocess as sp, sys, tempfile, time
+import os, shlex, signal, stat, subprocess as sp, sys, tempfile, time
 from pathlib import Path
 
 def require(ok, message):
@@ -44,6 +44,18 @@ with tempfile.TemporaryDirectory(prefix="kyd-", dir=os.environ["RUNNER_TEMP"]) a
     for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
         (work / key).mkdir(mode=0o700)
         env[key] = str(work / key)
+    # Use the GTK development stack already required by Tauri. This is a
+    # separate test process and is never installed or linked into Kaydence.
+    probe = work / "accessible-views"
+    source = Path("tests/linux-accessibility.c").resolve(strict=True)
+    flags = sp.check_output(["pkg-config", "--cflags", "--libs", "atspi-2", "gobject-2.0"],
+                            env=env, cwd=work, timeout=10, text=True)
+    sp.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", probe,
+            *shlex.split(flags)], cwd=work, env=env, timeout=30, check=True)
+    sp.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
+            "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set",
+            "org.a11y.Status", "IsEnabled", "<true>"],
+           env=env, cwd=work, timeout=10, check=True)
     pkg = work / "pkg"
     sp.run(["/usr/bin/dpkg-deb", "-x", debs[0], pkg], env=env, cwd=work, timeout=30, check=True)
     app, ctl = (pkg / "usr/bin" / name for name in ("kaydence", "kaydence-ctl"))
@@ -88,6 +100,10 @@ with tempfile.TemporaryDirectory(prefix="kyd-", dir=os.environ["RUNNER_TEMP"]) a
         for path in probes:
             require(not path.exists(), "startup cleanup did not consume its synthetic fixture")
             path.write_bytes(b"synthetic")
+
+        sp.run([probe, str(owner.pid)], cwd=work, env=dict(env, KAY_TEST_PRIVATE_BUS="1"),
+               stdin=sp.DEVNULL, timeout=60, check=True)
+        require(owner.poll() is None, "desktop exited while navigating views")
 
         # Same profile, distinct runtime. A socket collision cannot pass this test.
         other = work / "other-runtime"
