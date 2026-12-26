@@ -9,7 +9,7 @@ interface Props {
 }
 
 // Clicking Retry focuses this window. Give the user time to return to the
-// named editor. Rust rechecks the original app and secure field before typing.
+// named editor. Rust rechecks the original window and secure field before typing.
 export function HeldCards({ entries, allowRetry, onRecover, onDiscard }: Props): JSX.Element {
   const [retry, setRetry] = useState<{ id: string; until: number } | null>(null);
   const [count, setCount] = useState(5);
@@ -17,7 +17,7 @@ export function HeldCards({ entries, allowRetry, onRecover, onDiscard }: Props):
   const [notice, setNotice] = useState("");
   const recover = useRef(onRecover);
   recover.current = onRecover;
-  const active = allowRetry && entries.some(entry => entry.id === retry?.id);
+  const active = allowRetry && entries.some(entry => entry.id === retry?.id && !!entry.targetApp);
   useEffect(() => {
     if (!retry) return;
     if (!active) { setRetry(null); return; }
@@ -33,7 +33,7 @@ export function HeldCards({ entries, allowRetry, onRecover, onDiscard }: Props):
       setRetry(null);
       // A suspended or backgrounded WebView must not inject minutes later.
       if (remaining < -1500 || remaining > 0 || document.hasFocus()) {
-        setNotice("Retry cancelled. Switch to the original app during the countdown.");
+        setNotice("Retry cancelled. Switch to the original window during the countdown.");
         return;
       }
       setSending(true);
@@ -47,11 +47,11 @@ export function HeldCards({ entries, allowRetry, onRecover, onDiscard }: Props):
     {entries.map(held => (
       <section key={held.id} className="kd-held-drawer" aria-label="Held dictation">
         <div className="ls-held-text">
-          <strong>{held.transientOnly ? "Held in memory" : "Held"} · {held.reason === "delivery_unconfirmed" ? "Check for partial text before copying" : (held.targetApp || "No known app")}</strong>
+          <strong>{held.transientOnly ? "Held in memory" : "Held"} · {held.reason === "delivery_unconfirmed" ? "Check for partial text before copying" : (held.targetApp || "Original window unavailable · Copy only")}</strong>
           <div className="kd-truncate">{held.text}</div>
         </div>
         {retry?.id === held.id ? <>
-          <span role="status">Focus the field in {held.targetApp} · {count}s</span>
+          <span role="status">Focus the original {held.targetApp} window · {count}s</span>
           <button className="kd-btn" onClick={() => setRetry(null)}>Cancel retry</button>
         </> : <>
           {held.targetApp && <button className="kd-btn" disabled={!!retry || sending || !allowRetry}

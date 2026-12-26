@@ -1387,3 +1387,14 @@ dialog.kd-dialog-backdrop[open] {
 .ls-doctor .kd-card .ls-actions { margin-top: 10px; }
 .ls-doctor .kd-card { font-size: var(--text-sm); }
 .ls-doctor summary { cursor: pointer; font-weight: 600; }
+
+.ls-practice-gate { display: grid; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.ls-practice-gate .kd-gate-inner, .ls-practice-gate .kd-card { min-width: 0; }
+.ls-practice-gate label { display: grid; gap: 6px; }
+.ls-practice-gate p { color: var(--muted); margin: 0; line-height: 1.45; }
+.ls-practice-gate details { color: var(--muted); font-size: var(--text-xs); }
+.ls-practice-gate summary { cursor: pointer; color: var(--accent-ink); }
+.ls-practice-gate code { color: var(--ink); }
+.ls-gate-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ls-gate-actions .kd-btn[aria-pressed="true"] { color: var(--accent-ink); border-color: currentColor; }
+.ls-practice-gate .kd-hold-btn { touch-action: none; }

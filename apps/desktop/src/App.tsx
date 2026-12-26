@@ -38,6 +38,7 @@ import {
   selectLocalAsrModel,
   subscribeSessionState,
   updateCleanupDial,
+  updateFocusPolicy,
   updateHotkeyBinding,
   updateHotkeyMode,
   type AppSnapshot,
@@ -439,7 +440,6 @@ export function App(): JSX.Element {
           {activeSection === "conductor" && (
             <ConductorGateView
               auditLog={auditLog}
-              hotkeyDisplay={hotkeyDisplay}
               onEvaluate={evaluateConductorProposal}
               onRecordDecision={async (params: {
                 proposalId: string;
@@ -466,7 +466,9 @@ export function App(): JSX.Element {
               activeShortcut={hotkeyDisplay}
               optionFallback={osSkin === "mac" && !!activeDoctor?.hotkeyRegistered &&
                 snapshot.settings.hotkey.primary_binding === "RightAlt" && activeDoctor.defaultHotkey !== "RightAlt"}
-              settingsBusy={!!pending}
+              settingsBusy={!!pending || ["arming", "listening", "processing", "model_loading"].includes(capsule.state)}
+              onChangeFocusPolicy={policy => changeSetting("settings", () => updateFocusPolicy(policy),
+                "Couldn’t change text delivery. Finish recording and try again.")}
               onChangeHotkeyBinding={changeBinding}
               onChangeHotkeyMode={(mode: HotkeyMode) => changeSetting("settings", () => updateHotkeyMode(mode),
                 "Couldn’t change the shortcut mode. Finish recording and try again.")}

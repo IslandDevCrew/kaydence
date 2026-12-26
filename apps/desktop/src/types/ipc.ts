@@ -105,6 +105,7 @@ export interface ConductorProposalEvaluation {
   armingDelayMs: number;
   holdDurationMs: number;
   voiceConfirmAllowed: boolean;
+  hadControlCharsStripped?: boolean;
   rationale: string;
 }
 
@@ -473,32 +474,7 @@ let previewHistory: HistorySession[] = [
   },
 ];
 
-let previewAudit: ConductorAuditEntry[] = [
-  {
-    seq: 1,
-    timestamp: "10:14",
-    proposalId: "prop_read_01",
-    tier: "tier0_read",
-    targetHost: "this-machine",
-    approved: true,
-    summary: "git status --short && cargo test --no-run",
-    canonicalHash: previewTag("git status --short"),
-    prevHash: "genesis_00000000",
-    entryHash: previewTag("entry_1"),
-  },
-  {
-    seq: 2,
-    timestamp: "10:29",
-    proposalId: "prop_dest_02",
-    tier: "tier3_destructive",
-    targetHost: "linux-box",
-    approved: false,
-    summary: "git push --force origin main (cancelled via Esc)",
-    canonicalHash: previewTag("git push --force origin main"),
-    prevHash: previewTag("entry_1"),
-    entryHash: previewTag("entry_2"),
-  },
-];
+let previewAudit: ConductorAuditEntry[] = [];
 
 function classifyPreviewProposal(
   commandSummary: string,
@@ -528,7 +504,7 @@ function classifyPreviewProposal(
       holdDurationMs: 0,
       voiceConfirmAllowed: false,
       rationale:
-        "Hard-refused by Rust policy engine: credential stores, SSH keys, root wipes, and Confirm Gate tampering cannot be approved.",
+        "This example requests protected data or an unsafe change.",
     };
   }
   if (
@@ -548,7 +524,7 @@ function classifyPreviewProposal(
       holdDurationMs: 800,
       voiceConfirmAllowed: false,
       rationale:
-        "Irreversible mutation detected. Requires 500 ms anti-clickjacking arming lock plus continuous 800 ms physical hold.",
+        "This example could overwrite work. Hold the button to practice approval.",
     };
   }
   if (
@@ -568,7 +544,7 @@ function classifyPreviewProposal(
       holdDurationMs: 0,
       voiceConfirmAllowed: false,
       rationale:
-        "External egress or cross-host mutation. Verbatim command is JCS-hashed and requires physical confirm chord after 500 ms arming.",
+        "This example would send information outside this computer.",
     };
   }
   if (
@@ -588,7 +564,7 @@ function classifyPreviewProposal(
       holdDurationMs: 0,
       voiceConfirmAllowed: false,
       rationale:
-        "Read-only workspace inspection inside allowlisted repo jail. Runs quietly via Capsule badge without modal fatigue.",
+        "This example checks workspace status.",
     };
   }
   return {
@@ -602,7 +578,7 @@ function classifyPreviewProposal(
     holdDurationMs: 0,
     voiceConfirmAllowed: false,
     rationale:
-      "Reversible local workspace edit/test. Pre-action git undo snapshot ref recorded automatically before execution.",
+      "This example changes local files.",
   };
 }
 
@@ -903,6 +879,16 @@ export async function fetchConductorAuditLog(): Promise<ConductorAuditEntry[]> {
   } catch {
     return [];
   }
+}
+
+export type FocusPolicy = AppSnapshot["settings"]["injection"]["unknown_focus_policy"];
+
+export async function updateFocusPolicy(policy: FocusPolicy): Promise<AppSnapshot> {
+  if (!isTauri()) {
+    previewSnapshotState.settings.injection.unknown_focus_policy = policy;
+    return structuredClone(previewSnapshotState);
+  }
+  return invoke<AppSnapshot>("set_unknown_focus_policy", { policy });
 }
 
 export async function updateCleanupDial(dial: CleanupDial): Promise<AppSnapshot> {

@@ -3,6 +3,7 @@ import { UiIcon } from "../components/BrandMark";
 import { AppCleanup } from "../components/AppCleanup";
 import type {
   AppSnapshot,
+  FocusPolicy,
   HistoryAudioAsset,
   HistorySession,
   HotkeyMode,
@@ -28,6 +29,7 @@ export interface HistorySettingsViewProps {
   activeShortcut: string;
   optionFallback: boolean;
   settingsBusy: boolean;
+  onChangeFocusPolicy: (policy: FocusPolicy) => Promise<void>;
   onChangeHotkeyBinding: (binding: string) => Promise<void>;
   onChangeHotkeyMode: (mode: HotkeyMode) => Promise<void>;
   onPlayAudio: (sessionId: string) => Promise<void>;
@@ -47,6 +49,7 @@ export function HistorySettingsView({
   activeShortcut,
   optionFallback,
   settingsBusy,
+  onChangeFocusPolicy,
   onChangeHotkeyBinding,
   onChangeHotkeyMode,
   onPlayAudio,
@@ -313,20 +316,23 @@ export function HistorySettingsView({
               <span className="kd-badge kd-badge-good">{snapshot.settings.privacy.ephemeral_wal_enabled ? "Delete after sending" : "Retain locally"}</span>
             </div>
             <div className="kd-list-row">
-              <span>Secure-Field Refusal</span>
+              <span>Protected text</span>
               <span className="kd-badge kd-badge-shield">15s to keep text</span>
             </div>
             <div className="kd-list-row">
-              <span>Opaque Focus Policy</span>
-              <span className="kd-badge">
-                {snapshot.settings.injection.unknown_focus_policy === "refuse"
-                  ? "Fail-closed Refuse"
-                  : "Warn & Allow"}
-              </span>
+              <label htmlFor="unknown-field">When a field can’t be verified</label>
+              <select className="kd-select" id="unknown-field" aria-describedby="field-policy-help"
+                disabled={settingsBusy}
+                value={snapshot.settings.injection.unknown_focus_policy}
+                onChange={e => void onChangeFocusPolicy(e.currentTarget.value === "refuse" ? "refuse" : "warn_and_allow")}>
+                <option value="warn_and_allow">Send with a warning</option>
+                <option value="refuse">Block insertion</option>
+              </select>
+              <p id="field-policy-help">This applies only inside the original window. Known password fields always block insertion.</p>
             </div>
             <div className="kd-list-row">
-              <span>Cloud Screen Capture</span>
-              <span className="kd-badge kd-badge-good">Permanently Banned</span>
+              <span>Screen capture</span>
+              <span className="kd-badge kd-badge-good">Off</span>
             </div>
           </section>
         </div>

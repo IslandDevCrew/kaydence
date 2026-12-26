@@ -46,6 +46,26 @@ For a live preview, choose a text style with Whisper Base and turn on
 final pass can insert text. [ADR-0028](docs/decisions/0028-local-dictation-preview.md)
 describes how the preview is isolated from delivery.
 
+## Keep words in the intended window
+
+Start in the window where the text belongs. A change detected at release,
+during a live draft or before insertion stops automatic delivery. If **Retry
+in 5s** is available, return to the original window and field during the
+countdown. After a restart or when Kaydence cannot identify the window, use
+**Copy**. Check for partial text first. Two fields or browser tabs can share
+a window, so check the destination before speaking.
+
+In **History & Settings → Privacy & recovery**, choose **Block insertion**
+if the receiving app cannot identify its field reliably. The default **Send
+with a warning** can allow an unverified field in the original window.
+A known protected field blocks insertion in either mode. Keep only text you
+intend to recover. Use [the desktop checklist](tests/inject_matrix.md) with
+a blank note before trying an unfamiliar editor.
+
+**Conductor is a local practice screen.** It evaluates sample commands and
+records practice choices locally. It has no command runner or live remote
+connection. Use sample text without credentials or other private content.
+
 ## Development
 - Read the [project rules](AGENTS.md) and [product requirements](docs/PRD.md).
 - See [the toolchain](SCAFFOLD.md) and [architecture decisions](docs/decisions/).
