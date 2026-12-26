@@ -155,7 +155,7 @@ pub enum CompositorHotkey {
     Bound,
     /// Wayland + the compositor can be queried (Hyprland) but has no binding.
     NotBound,
-    /// Wayland on a compositor we cannot query (GNOME/KDE/Sway).
+    /// The compositor cannot reveal the command (e.g. Lua, GNOME, KDE or Sway).
     Unverifiable,
 }
 
@@ -168,11 +168,9 @@ pub fn classify_compositor_hotkey(
     if !wayland_session {
         return CompositorHotkey::NotApplicable;
     }
-    match hyprland_binds {
-        Some(binds) if crate::inject::hyprland::binds_mention(binds, needle) => {
-            CompositorHotkey::Bound
-        }
-        Some(_) => CompositorHotkey::NotBound,
+    match hyprland_binds.and_then(|data| crate::inject::hyprland::recording_binding(data, needle)) {
+        Some(true) => CompositorHotkey::Bound,
+        Some(false) => CompositorHotkey::NotBound,
         None => CompositorHotkey::Unverifiable,
     }
 }
@@ -223,8 +221,7 @@ pub fn wayland_hotkey_guidance(status: CompositorHotkey) -> Option<String> {
              docs/platforms/OMARCHY.md."
         )),
         CompositorHotkey::Unverifiable => Some(format!(
-            "Wayland: apps cannot grab global keys. Add a custom shortcut in your desktop \
-             settings that runs `{bin} record toggle`."
+            "Try your desktop shortcut once to verify it. To set one up, bind it to `{bin} record toggle`."
         )),
         CompositorHotkey::NotApplicable | CompositorHotkey::Bound => None,
     }
@@ -633,7 +630,7 @@ mod tests {
             r#"[{"key":"F10","dispatcher":"__lua","arg":"9","description":"Kaydence: dictate"}]"#;
         assert_eq!(
             classify_compositor_hotkey(true, Some(bound), "kaydence"),
-            Bound
+            Unverifiable
         );
         assert!(wayland_hotkey_guidance(NotBound)
             .unwrap()

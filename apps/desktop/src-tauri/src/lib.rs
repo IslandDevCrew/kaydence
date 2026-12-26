@@ -5203,8 +5203,12 @@ fn control_command<R: tauri::Runtime>(
     }
 
     let at_ms = elapsed_ms(started);
-    {
-        // Step 1. A command arrived: the compositor binding demonstrably works.
+    if matches!(
+        cmd,
+        hotkeys::ControlCommand::Start | hotkeys::ControlCommand::Toggle
+    ) {
+        // Only the start side demonstrates a recording command. Polling
+        // and stray releases cannot prove a usable compositor shortcut.
         let snapshot = app.state::<RuntimeSnapshot>();
         let first_run = snapshot.snapshot().settings.first_run;
         if !first_run.hotkey_registered {

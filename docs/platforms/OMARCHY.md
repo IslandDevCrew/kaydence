@@ -85,10 +85,11 @@ KAYDENCE_WHISPER_MODEL=~/path/ggml-base.en-q5_1.bin KAYDENCE_E2E_CLIP=~/path/spe
   KAYDENCE_E2E_EXPECT="words you expect" bash scripts/linux-e2e-dictation-proof.sh
 ```
 
-- **First-run says the hotkey is not registered.** Expected until a binding exists:
-  Kaydence reads `hyprctl binds` and looks for a description starting with
-  "Kaydence:" (Lua binds hide their command). Pressing the key once also marks
-  it registered.
+- **First run says the hotkey needs checking.** Try your shortcut once.
+  Lua hides commands from `hyprctl binds`. Kaydence waits for a recording
+  start or toggle command. Plain exec bindings can also be verified from a
+  toggle or a matching press and release pair. A description, launcher or
+  status poll alone cannot verify the shortcut.
 - **Nothing types while the screen is locked.** Correct: the lock screen holds
   keyboard focus, so no window is a valid target and the text is held in history.
 - **Hyprland `ecosystem:enforce_permissions`**: if enabled, allow Kaydence's
