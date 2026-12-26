@@ -16,7 +16,8 @@ boundaries.
   protocol is enabled.
 - `linux-desktop-smoke.sh` — GitHub-hosted Ubuntu CI only. Under `xvfb-run -a
   dbus-run-session --`, extract the single built `.deb` into a private temporary
-  tree. Check both packaged `record status` clients, file and socket permissions,
+  tree. The hosted test needs `at-spi2-core` for the private accessibility bus.
+  Check both packaged `record status` clients, file and socket permissions,
   and duplicate profile refusal before practice or history cleanup. Its
   `linux-accessibility.c` helper visits five views through the launched app's
   AT-SPI navigation buttons and checks a unique control or region in each.

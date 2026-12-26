@@ -76,6 +76,9 @@ public static class NativeWindowProof {
     public static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 }
@@ -212,17 +215,18 @@ function Wait-UiaElement {
   )
 
   $deadline = [DateTime]::UtcNow.AddSeconds($Timeout)
-  $condition = [System.Windows.Automation.PropertyCondition]::new(
-    [System.Windows.Automation.AutomationElement]::NameProperty,
-    $Name
-  )
-
   while ([DateTime]::UtcNow -lt $deadline) {
     try {
       $root = [System.Windows.Automation.AutomationElement]::FromHandle($WindowHandle)
-      $matches = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
-      for ($index = 0; $index -lt $matches.Count; $index += 1) {
-        $candidate = $matches.Item($index)
+      # Ask for the full WebView subtree. Name-only provider queries can
+      # run before Chromium has populated accessibility for a new document.
+      $elements = $root.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition
+      )
+      for ($index = 0; $index -lt $elements.Count; $index += 1) {
+        $candidate = $elements[$index]
+        if (([string] $candidate.Current.Name).Trim() -cne $Name) { continue }
         $programmaticName = $candidate.Current.ControlType.ProgrammaticName
         if ([string]::IsNullOrWhiteSpace($ControlTypeName) -or $programmaticName -eq "ControlType.$ControlTypeName") {
           return $candidate
@@ -276,7 +280,7 @@ function Export-UiaTree {
   $limit = [Math]::Min($elements.Count, 2000)
   for ($index = 0; $index -lt $limit; $index += 1) {
     try {
-      $element = $elements.Item($index)
+      $element = $elements[$index]
       $name = ($element.Current.Name -replace "[`r`n`t]+", " ").Trim()
       $automationId = ($element.Current.AutomationId -replace "[`r`n`t]+", " ").Trim()
       $null = $lines.Add(
@@ -341,6 +345,7 @@ function Test-CapturedBitmap {
 
 function Capture-Region {
   param(
+    [IntPtr] $WindowHandle,
     [int] $X,
     [int] $Y,
     [int] $Width,
@@ -355,21 +360,26 @@ function Capture-Region {
     $Height,
     [System.Drawing.Imaging.PixelFormat]::Format24bppRgb
   )
-  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
   try {
-    $graphics.CopyFromScreen(
-      $X,
-      $Y,
-      0,
-      0,
-      [System.Drawing.Size]::new($Width, $Height),
-      [System.Drawing.CopyPixelOperation]::SourceCopy
-    )
-  } finally {
-    $graphics.Dispose()
-  }
-
-  try {
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+      if ([NativeWindowProof]::GetForegroundWindow() -ne $WindowHandle) {
+        throw "The Kaydence test window is not in the foreground."
+      }
+      $graphics.CopyFromScreen(
+        $X,
+        $Y,
+        0,
+        0,
+        [System.Drawing.Size]::new($Width, $Height),
+        [System.Drawing.CopyPixelOperation]::SourceCopy
+      )
+      if ([NativeWindowProof]::GetForegroundWindow() -ne $WindowHandle) {
+        throw "Foreground changed during the capture. Dropping the frame."
+      }
+    } finally {
+      $graphics.Dispose()
+    }
     $validation = Test-CapturedBitmap -Bitmap $bitmap -ExpectedWidth $ExpectedWidth -ExpectedHeight $ExpectedHeight
     $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
   } finally {
@@ -409,6 +419,7 @@ function Capture-AppState {
   $windowPath = Join-Path $OutputDirectory "$Slug-native-windows-runner.png"
   $uiaPath = Join-Path $OutputDirectory "$Slug-native-windows-uia.tsv"
   $clientCapture = Capture-Region `
+    -WindowHandle $WindowHandle `
     -X $clientOrigin.X `
     -Y $clientOrigin.Y `
     -Width $metrics.ClientWidth `
@@ -417,6 +428,7 @@ function Capture-AppState {
     -ExpectedWidth 900 `
     -ExpectedHeight 600
   $windowCapture = Capture-Region `
+    -WindowHandle $WindowHandle `
     -X $metrics.WindowX `
     -Y $metrics.WindowY `
     -Width $metrics.WindowWidth `
@@ -454,13 +466,24 @@ try {
     Write-Host "DPI awareness context was already fixed by the runner host; continuing with measured client bounds."
   }
 
-  $appProcess = Start-Process -FilePath $ExecutablePath -PassThru
+  # Test process only. No system or user policy overrides. Elevated hosts
+  # may ignore this hint, so the UIA evidence below is always required.
+  $previousArguments = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+  try {
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--force-renderer-accessibility"
+    $appProcess = Start-Process -FilePath $ExecutablePath -PassThru
+  } finally {
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $previousArguments
+  }
   $windowHandle = Wait-NativeWindow -Process $appProcess -Timeout $TimeoutSeconds
   $null = Resize-NativeClient -WindowHandle $windowHandle -Width 900 -Height 600
+  $null = [NativeWindowProof]::ShowWindowAsync($windowHandle, 9)
+  $null = [NativeWindowProof]::SetForegroundWindow($windowHandle)
 
   # Match controls unique to the active view, not labels also present
   # in the navigation rail. Use an empty profile on an isolated runner.
-  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "01-dictate" -ExpectedName "Offline speech model"))
+  $null = Wait-UiaElement -WindowHandle $windowHandle -Name "Offline speech model"
+  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "01-dictate" -ExpectedName "Set up local dictation."))
 
   Invoke-UiaButton -WindowHandle $windowHandle -Name "Personal Lexicon"
   $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "02-lexicon" -ExpectedName "Filter Personal Lexicon"))
@@ -510,6 +533,19 @@ try {
     error = $_.Exception.Message
     script_stack = $_.ScriptStackTrace
     boundary = "Failure is fail-closed. No Windows WebView proof may be claimed from this run."
+  }
+  # Preserve a diagnostic on the clean hosted runner only. A failed lookup
+  # is never a successful capture and must not include another app's tree.
+  if ($env:GITHUB_ACTIONS -eq "true" -and $env:RUNNER_ENVIRONMENT -eq "github-hosted" -and
+      $windowHandle -ne [IntPtr]::Zero -and $null -ne $appProcess -and -not $appProcess.HasExited) {
+    try {
+      $owner = [System.Windows.Automation.AutomationElement]::FromHandle($windowHandle)
+      if ($owner.Current.ProcessId -eq $appProcess.Id) {
+        Export-UiaTree -WindowHandle $windowHandle -Path (Join-Path $OutputDirectory "failure-uia.tsv")
+      }
+    } catch {
+      Write-Host "WebView tree unavailable after the failed assertion."
+    }
   }
   $failure | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutputDirectory "failure.json") -Encoding utf8
 } finally {

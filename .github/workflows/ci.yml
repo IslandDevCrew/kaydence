@@ -127,7 +127,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf \
-            libfuse2 file clang libclang-dev cmake libarchive-tools xvfb dbus-x11 xauth
+            libfuse2 file clang libclang-dev cmake libarchive-tools xvfb dbus-x11 xauth at-spi2-core
       - name: install workspace deps
         run: pnpm install --frozen-lockfile
       - name: install pinned Tauri CLI (--ignore-scripts, no npx --yes)
@@ -146,7 +146,7 @@ jobs:
       - name: portable x86 ISA baseline gate (K-21)
         shell: bash
         run: bash scripts/verify-x86-isa-baseline.sh target/release
-      - name: boot the packaged Linux app and check its control socket
+      - name: check packaged Linux navigation, control socket and profile ownership
         run: xvfb-run -a dbus-run-session -- bash tests/linux-desktop-smoke.sh target/release/bundle/deb
       - name: build offline test tools separately from the installers
         shell: bash
