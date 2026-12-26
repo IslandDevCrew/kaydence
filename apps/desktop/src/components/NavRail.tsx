@@ -1,3 +1,4 @@
+import { sectionKeys } from "./sectionKeys";
 import { BrandMarkV3, UiIcon, type UiIconName } from "./BrandMark";
 import { isTauriRuntime } from "../types/ipc";
 import type { NavSection, OsSkin, ThemePreference } from "../types/ipc";
@@ -6,13 +7,12 @@ const NAV_ITEMS: ReadonlyArray<{
   id: NavSection;
   label: string;
   icon: UiIconName;
-  shortcut: string;
 }> = [
-  { id: "home", label: "Dictate", icon: "home", shortcut: "1" },
-  { id: "lexicon", label: "Personal Lexicon", icon: "lexicon", shortcut: "2" },
-  { id: "doctor", label: "System Doctor", icon: "doctor", shortcut: "3" },
-  { id: "conductor", label: "Conductor", icon: "conductor", shortcut: "4" },
-  { id: "history", label: "History & Settings", icon: "history", shortcut: "5" },
+  { id: "home", label: "Dictate", icon: "home" },
+  { id: "lexicon", label: "Personal Lexicon", icon: "lexicon" },
+  { id: "doctor", label: "System Doctor", icon: "doctor" },
+  { id: "conductor", label: "Conductor", icon: "conductor" },
+  { id: "history", label: "History & Settings", icon: "history" },
 ];
 
 export interface NavRailProps {
@@ -56,6 +56,8 @@ export function NavRail({
               key={item.id}
               type="button"
               aria-current={active ? "page" : undefined}
+              aria-keyshortcuts={`Alt+${sectionKeys[item.id]}`}
+              title={`${item.label} (${osSkin === "mac" ? "⌥" : "Alt+"}${sectionKeys[item.id]})`}
               className={active ? "kd-nav-btn is-active" : "kd-nav-btn"}
               onClick={() => onSelectSection(item.id)}
             >
@@ -69,7 +71,7 @@ export function NavRail({
                 </span>
               ) : (
                 <span className="kd-nav-shortcut" aria-hidden="true">
-                  ⌥{item.shortcut}
+                  {osSkin === "mac" ? "⌥" : "Alt+"}{sectionKeys[item.id]}
                 </span>
               )}
             </button>

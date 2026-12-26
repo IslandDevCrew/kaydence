@@ -2,6 +2,7 @@ import { ListeningPanel, savedView, type ListeningView } from "./components/List
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { CapsuleHud } from "./components/CapsuleHud";
 import { NavRail } from "./components/NavRail";
+import { sectionKey } from "./components/sectionKeys";
 import { ConductorGateView } from "./views/ConductorGateView";
 import { DoctorView } from "./views/DoctorView";
 import { HistorySettingsView } from "./views/HistorySettingsView";
@@ -214,20 +215,21 @@ export function App(): JSX.Element {
   // Keyboard navigation: Alt+1..5 switches views, Alt+T cycles Dark/Light
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.altKey) return;
-      if (e.key === "1") { e.preventDefault(); setActiveSection("home"); }
-      if (e.key === "2") { e.preventDefault(); setActiveSection("lexicon"); }
-      if (e.key === "3") { e.preventDefault(); setActiveSection("doctor"); }
-      if (e.key === "4") { e.preventDefault(); setActiveSection("conductor"); }
-      if (e.key === "5") { e.preventDefault(); setActiveSection("history"); }
-      if (e.key === "t" || e.key === "T") {
-        e.preventDefault();
+      const target = sectionKey(e, detectedOs);
+      if (!target || document.querySelector("dialog[open]")) return;
+      if (e.target instanceof Element && e.target.closest(
+        "input, textarea, select, [contenteditable], [role=textbox], [role=combobox]",
+      )) return;
+      e.preventDefault();
+      if (target === "theme") {
         setThemePref((cur) => (cur === "dark" ? "light" : "dark"));
+      } else {
+        setActiveSection(target);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [detectedOs]);
 
   async function handleRecoverHeld(id: string, action: "keep" | "copy" | "insert"): Promise<void> {
     try {
