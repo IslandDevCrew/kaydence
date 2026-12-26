@@ -12,8 +12,9 @@
 //! up to its last flushed sample. The header is hand-rolled (44 fixed bytes,
 //! fully covered by tests) to keep the WAL core dependency-free.
 //!
-//! fsync discipline (invariant 2): flush+sync at every `SYNC_INTERVAL_SAMPLES`
-//! boundary and at finalize. Between syncs the OS page cache may hold up to
+//! fsync discipline (invariant 2): sync with the first audio on the drain
+//! thread, at every `SYNC_INTERVAL_SAMPLES` boundary and at finalize.
+//! Between syncs the OS page cache may hold up to
 //! ~5 s of audio; a *machine* crash can lose only that window, a *process*
 //! crash loses nothing already `write()`ten.
 
@@ -64,7 +65,9 @@ impl WalWriter {
         }
         let mut file = crate::privacy_fs::open_private_rw_create(&path)?;
         file.write_all(&wav_header(0))?;
-        file.sync_all()?;
+        // No audio exists yet. The header is already visible after write_all,
+        // including to a recovery process. Keep the device flush off the
+        // hotkey path and sync it with the first nonempty block below.
         Ok(Self {
             file,
             path,
@@ -84,6 +87,9 @@ impl WalWriter {
     /// Append f32 samples (capture format), stored as i16 PCM. Write-ahead:
     /// callers MUST invoke this before handing the same samples to the engine.
     pub fn append(&mut self, samples: &[f32]) -> Result<(), WalError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
         // Convert on the capture task (not the RT callback — that only feeds
         // the ring buffer; see audio/AGENTS.md invariant 1).
         let mut buf = Vec::with_capacity(samples.len() * 2);
@@ -94,12 +100,18 @@ impl WalWriter {
         let write_res = self.file.write_all(&buf);
         buf.fill(0);
         write_res?;
+        let first_block = self.samples_written == 0;
         self.samples_written += samples.len() as u64;
         self.samples_since_sync += samples.len() as u64;
-        if self.samples_since_sync >= SYNC_INTERVAL_SAMPLES {
+        if first_block {
+            // Include the new file's metadata and first samples. A resampler
+            // may have produced empty output before this block.
+            self.file.sync_all()?;
+        } else if self.samples_since_sync >= SYNC_INTERVAL_SAMPLES {
             self.file.sync_data()?;
-            self.samples_since_sync = 0;
         }
+        // Keep the periodic checkpoint anchored to capture start.
+        self.samples_since_sync %= SYNC_INTERVAL_SAMPLES;
         Ok(())
     }
 
@@ -357,6 +369,36 @@ mod tests {
         let bits = u16::from_le_bytes(bytes[34..36].try_into().unwrap());
         let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
         (rate, ch, bits, data_len)
+    }
+
+    #[test]
+    fn empty_session_has_a_recoverable_header_before_any_audio() {
+        let dir = tmp();
+        let mut writer = WalWriter::create(&dir, "01EMPTY").unwrap();
+        writer.append(&[]).unwrap();
+        let path = writer.path().to_owned();
+        assert_eq!(std::fs::read(&path).unwrap(), wav_header(0));
+        drop(writer);
+        assert_eq!(recover(&path).unwrap().samples, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_block_sync_preserves_the_five_second_checkpoint_and_tail() {
+        let dir = tmp();
+        let mut writer = WalWriter::create(&dir, "01FIRST").unwrap();
+        writer.append(&[]).unwrap();
+        writer.append(&[0.25; 13]).unwrap();
+        let path = writer.path().to_owned();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), HEADER_LEN + 26);
+        assert_eq!(writer.samples_since_sync, 13);
+        writer
+            .append(&vec![0.2; SYNC_INTERVAL_SAMPLES as usize - 9])
+            .unwrap();
+        assert_eq!(writer.samples_since_sync, 4);
+        drop(writer);
+        assert_eq!(recover(&path).unwrap().samples, SYNC_INTERVAL_SAMPLES + 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
