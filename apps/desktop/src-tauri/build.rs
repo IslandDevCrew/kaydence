@@ -136,9 +136,10 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
                 ));
             }
         }
-        return Ok(true);
     }
 
+    // Old Visual Studio logs can survive a generator switch. They must
+    // never authorize a current Ninja build whose object rules fail.
     let ninja = wdir.join("build.ninja");
     if ninja.is_file() {
         let bytes = fs::read(&ninja)
@@ -163,6 +164,13 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
                 let mut flags = None;
                 while let Some(binding) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
                     if let Some(value) = binding.trim_start().strip_prefix("FLAGS =") {
+                        // An unexpanded variable or continued Ninja line could
+                        // hide a later /Od. Only literal flags are proof.
+                        if value.contains('$') {
+                            return Err(format!(
+                                "Issue #59 guard: unresolved FLAGS for {output}.obj"
+                            ));
+                        }
                         if flags.replace(value).is_some() {
                             return Err(format!(
                                 "Issue #59 guard: duplicate FLAGS for {output}.obj"
@@ -187,7 +195,7 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
         return Ok(true);
     }
 
-    Ok(false)
+    Ok(!tlogs.is_empty())
 }
 
 fn verify_windows_msvc_whisper_release(

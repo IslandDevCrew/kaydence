@@ -169,12 +169,14 @@ for wdir in whisper_dirs:
             print(f"PASS (MSBuild tlogs): {wdir} verified /O2|/Ox across {list(REQUIRED_TARGETS)}")
             overall_ok = True
 
-    elif ninja_file.is_file():
+    # A cached MSBuild run can leave tlogs in the Ninja build directory.
+    # Require every available source of evidence to agree.
+    if ninja_file.is_file():
         counts = dict.fromkeys(REQUIRED_TARGETS, 0)
         dir_failed = False
         for req, obj, flags in ninja_objects(decode_text(ninja_file)):
             counts[req] += 1
-            if len(flags) != 1 or not effective_o2(flags[0]):
+            if len(flags) != 1 or "$" in flags[0] or not effective_o2(flags[0]):
                 errors.append(f"{ninja_file}: {obj}.obj missing or unoptimized FLAGS: {str(flags)[:180]}")
                 dir_failed = True
         for req, count in counts.items():
@@ -184,7 +186,7 @@ for wdir in whisper_dirs:
         if not dir_failed:
             print(f"PASS (Ninja): {ninja_file} verified /O2 or /Ox on all objects {counts}")
             overall_ok = True
-    else:
+    elif not tlogs:
         errors.append(f"{wdir}: neither CL.command.*.tlog nor build.ninja found")
 
 if errors:
@@ -248,6 +250,8 @@ base = "\n# CMake generated object rules\n\n".join(ninja_lines)
 for name, content in {
     "broken-no-flags": base + extra + link,
     "broken-override": base + extra + "  FLAGS = /O2 /O1\n" + link,
+    "broken-continued": base + extra + "  FLAGS = /O2 $\n    /Od\n" + link,
+    "broken-variable": base + extra + "  FLAGS = /O2 $overrides\n" + link,
     "broken-duplicate": base + extra + "  FLAGS = /O2\n  FLAGS = /Od\n" + link,
     "broken-link-only": base.replace("whisper.dir", "notwhisper.dir") + link,
     "broken-hidden": base + extra + "  FLAGS = /Od /O2\n" + link,
@@ -256,6 +260,11 @@ for name, content in {
     d.mkdir(parents=True, exist_ok=True)
     (d / "build.ninja").write_text(content, encoding="utf-8")
 write_utf16le_tlog(root / "broken-msbuild-override", "/O2 /O1")
+mixed = root / "broken-stale-tlogs"
+write_utf16le_tlog(mixed, "/MD /O2")
+(mixed / "build/whisper-rs-sys-12345/out/build/build.ninja").write_text(
+    base.replace("/O2", "/Od"), encoding="utf-8"
+)
 PY
 
   local bad
