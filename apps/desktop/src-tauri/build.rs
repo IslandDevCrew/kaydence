@@ -292,7 +292,35 @@ fn enforce_issue_59_guard() {
     }
 }
 
+/// Metal uses Objective-C availability checks for newer features. In an
+/// optimized deployment-target build, Rust LTO can drop the weak definition
+/// from std. Let the system linker resolve it from the active Apple toolchain.
+fn link_apple_availability_runtime() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+        || env::var_os("CARGO_FEATURE_ASR_WHISPER_METAL").is_none()
+    {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    let library = std::process::Command::new("/usr/bin/xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "clang",
+            "--print-file-name=libclang_rt.osx.a",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|name| PathBuf::from(name.trim()))
+        .filter(|file| file.is_absolute() && file.is_file())
+        .unwrap_or_else(|| panic!("Metal builds require the active macOS SDK's libclang_rt.osx.a"));
+    println!("cargo:rustc-link-arg={}", library.display());
+}
+
 fn main() {
     enforce_issue_59_guard();
+    link_apple_availability_runtime();
     tauri_build::build();
 }

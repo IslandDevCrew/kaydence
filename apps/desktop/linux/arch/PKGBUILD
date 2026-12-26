@@ -5,8 +5,8 @@
 #
 # Shipped features match the CI "shipped ASR" lane for Linux: the embedded
 # frontend (custom-protocol) + the whisper.cpp CPU adapter (asr-whisper), built
-# portable (GGML_NATIVE=OFF) so the package runs on any x86_64/aarch64 CPU.
-# No model weights are bundled; first run fetches/validates them per ADR-0017.
+# with the same portable x86 flags as the Linux installers (K-21).
+# Import a local model on first run. No weights or downloader are bundled.
 
 pkgname=kaydence-git
 _pkgname=kaydence
@@ -44,6 +44,13 @@ prepare() {
 build() {
   cd "$_pkgname"
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target GGML_NATIVE=OFF
+  if [[ "$CARCH" == x86_64 ]]; then
+    local portable_env
+    local -a defaults
+    portable_env="$(bash scripts/verify-x86-isa-baseline.sh --print-cmake-env)" || return 1
+    read -r -a defaults <<< "$portable_env"
+    export "${defaults[@]}"
+  fi
   pnpm --filter kaydence-desktop build
   cargo build --frozen --release --manifest-path "$_manifest" \
     --features custom-protocol,asr-whisper --bin kaydence --bin kaydence-ctl

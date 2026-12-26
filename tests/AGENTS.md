@@ -14,6 +14,12 @@ boundaries.
   rejected, live app processes survive terminal handoff, the release bundle is
   staged and ad-hoc signed with `io.kaydence.app`, and Tauri's embedded custom
   protocol is enabled.
+- `linux-desktop-smoke.sh` — GitHub-hosted Ubuntu CI only. Under `xvfb-run -a
+  dbus-run-session --`, extract the single built `.deb` into a private temporary
+  tree. Check both packaged `record status` clients, file and socket permissions,
+  and duplicate profile refusal before practice or history cleanup. This uses
+  synthetic markers and no recordings. It provides no live desktop, compositor,
+  microphone, injection or ASR evidence.
 - `inject_matrix.md` — the per-app manual/automated checklist (see inject/).
 - `corpus/` — golden audio + expected outputs powering the ≥95% zero-edit
   metric; grow it with every real-world miss (a user-reported transcription

@@ -14,7 +14,7 @@ if ([string]::IsNullOrWhiteSpace($ExecutablePath)) {
   $ExecutablePath = Join-Path $repoRoot "target\release\kaydence.exe"
 }
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-  $OutputDirectory = Join-Path $repoRoot "ops\mission\evidence\windows-webview-proof"
+  $OutputDirectory = Join-Path $repoRoot "target\windows-webview-proof"
 }
 
 $ExecutablePath = [System.IO.Path]::GetFullPath($ExecutablePath)
@@ -85,10 +85,15 @@ function Get-SourceHashes {
   $hashes = [ordered]@{}
   $sourceFiles = @(
     "apps/desktop/src/App.tsx",
-    "apps/desktop/src/views/DictateView.tsx",
-    "apps/desktop/src/views/CleanupView.tsx",
-    "apps/desktop/src/views/PrivacyView.tsx",
-    "apps/desktop/src/views/FirstRunView.tsx"
+    "apps/desktop/src/components/NavRail.tsx",
+    "apps/desktop/src/components/CapsuleHud.tsx",
+    "apps/desktop/src/components/SpeechModel.tsx",
+    "apps/desktop/src/views/HomeView.tsx",
+    "apps/desktop/src/views/LexiconView.tsx",
+    "apps/desktop/src/views/DoctorView.tsx",
+    "apps/desktop/src/views/ConductorGateView.tsx",
+    "apps/desktop/src/views/HistorySettingsView.tsx",
+    "apps/desktop/src/styles.css"
   )
 
   foreach ($relativePath in $sourceFiles) {
@@ -453,27 +458,24 @@ try {
   $windowHandle = Wait-NativeWindow -Process $appProcess -Timeout $TimeoutSeconds
   $null = Resize-NativeClient -WindowHandle $windowHandle -Width 900 -Height 600
 
-  $null = Wait-UiaElement -WindowHandle $windowHandle -Name "Recent clean transcript"
-  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "board01" -ExpectedName "Recent clean transcript"))
+  # Match controls unique to the active view, not labels also present
+  # in the navigation rail. Use an empty profile on an isolated runner.
+  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "01-dictate" -ExpectedName "Offline speech model"))
 
-  Invoke-UiaButton -WindowHandle $windowHandle -Name "Cleanup"
-  $null = Wait-UiaElement -WindowHandle $windowHandle -Name "Cleanup & Injection"
-  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "board03" -ExpectedName "Cleanup & Injection"))
+  Invoke-UiaButton -WindowHandle $windowHandle -Name "Personal Lexicon"
+  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "02-lexicon" -ExpectedName "Filter Personal Lexicon"))
 
-  Invoke-UiaButton -WindowHandle $windowHandle -Name "Privacy"
-  $null = Wait-UiaElement -WindowHandle $windowHandle -Name "Privacy & Context"
-  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "board07" -ExpectedName "Privacy & Context"))
-
-  Invoke-UiaButton -WindowHandle $windowHandle -Name "General"
-  $null = Wait-UiaElement -WindowHandle $windowHandle -Name "First Run Setup & License"
-  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "board10" -ExpectedName "First Run Setup & License"))
-
-  Invoke-UiaButton -WindowHandle $windowHandle -Name "Review"
-  $null = Wait-UiaElement -WindowHandle $windowHandle -Name "First Run Proof"
-  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "board10-permissions" -ExpectedName "First Run Proof"))
-  foreach ($permissionName in @("Microphone", "UI Automation focus access", "Keyboard injection fallback")) {
+  Invoke-UiaButton -WindowHandle $windowHandle -Name "System Doctor"
+  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "03-doctor" -ExpectedName "Dictation checks"))
+  foreach ($permissionName in @("Microphone", "Dictation shortcut", "Text delivery")) {
     $null = Wait-UiaElement -WindowHandle $windowHandle -Name $permissionName
   }
+
+  Invoke-UiaButton -WindowHandle $windowHandle -Name "Conductor"
+  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "04-conductor" -ExpectedName "Conductor Confirm Gate"))
+
+  Invoke-UiaButton -WindowHandle $windowHandle -Name "History & Settings"
+  $captures.Add((Capture-AppState -WindowHandle $windowHandle -Slug "05-history" -ExpectedName "Local dictation history"))
 
   $manifest = [ordered]@{
     schema_version = 1

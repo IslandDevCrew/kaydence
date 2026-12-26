@@ -8,7 +8,7 @@
 # which bundles WebKitGTK/GTK so it runs on any distro, < 100 MB (operator
 # decision 2026-09-26, ADR-0023).
 #
-#   bash scripts/check-linux-packages.sh [bundle-dir] [--require-appimage]
+#   bash scripts/check-linux-packages.sh [bundle-dir] [--require-appimage|--require-all]
 #   (default bundle-dir: target/release/bundle)
 #
 # Needs bsdtar (libarchive) for .deb/.rpm; an AppImage is inspected with its
@@ -22,9 +22,12 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
 fi
 DIR="target/release/bundle"
 REQUIRE_APPIMAGE=0
+REQUIRE_ALL=0
 for arg in "$@"; do
   case "$arg" in
     --require-appimage) REQUIRE_APPIMAGE=1 ;;
+    --require-all) REQUIRE_ALL=1; REQUIRE_APPIMAGE=1 ;;
+    --*) echo "unknown option: $arg" >&2; exit 2 ;;
     *) DIR="$arg" ;;
   esac
 done
@@ -81,6 +84,13 @@ for app in "$DIR"/appimage/*.AppImage; do
   rm -rf "$WORK/squashfs-root"
 done
 
+if [ "$REQUIRE_ALL" = 1 ]; then
+  for format in deb rpm; do
+    if [ ! -s "$WORK/$format.list" ]; then
+      echo "  FAIL: no .$format in $DIR/$format"; fail=1
+    fi
+  done
+fi
 if [ "$REQUIRE_APPIMAGE" = 1 ] && [ "$found_appimage" = 0 ]; then
   echo "  FAIL: no AppImage in $DIR/appimage"; fail=1
 fi
