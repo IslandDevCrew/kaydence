@@ -1,8 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Modal } from "../components/Modal";
-import { HeldCards } from "../components/HeldCards";
 import { LexiconForm, type RuleEditor } from "../components/LexiconForm";
-import type { CleanupDial, HeldUtteranceDto, HistorySession, NavSection, SystemDoctorReport } from "../types/ipc";
+import type { CleanupDial, HistorySession, NavSection, SystemDoctorReport } from "../types/ipc";
 
 const dials = {
   raw: "Keep the original transcription without cleanup.",
@@ -15,7 +14,6 @@ interface Props {
   doctor: SystemDoctorReport | null;
   modelReady: boolean;
   shortcutError: string | null;
-  heldUtterances: HeldUtteranceDto[];
   historySessions: HistorySession[];
   hotkeyDisplay: string;
   toggle: boolean;
@@ -25,15 +23,13 @@ interface Props {
   modelSetup: ReactNode;
   onCycleHotkey: () => void;
   onCleanupChange: (dial: CleanupDial) => void;
-  onRecoverHeld: (id: string, action: "copy" | "insert") => Promise<void>;
-  onDiscardHeld: (id: string) => void;
   onNavigate: (section: NavSection) => void;
   children: ReactNode;
 }
 
-export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shortcutError, heldUtterances,
+export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shortcutError,
   historySessions, hotkeyDisplay, toggle, editor, allowTeaching, toolbar, modelSetup, onCycleHotkey, onCleanupChange,
-  onRecoverHeld, onDiscardHeld, onNavigate, children }: Props): JSX.Element {
+  onNavigate, children }: Props): JSX.Element {
   const [copy, setCopy] = useState("");
   const [teaching, teach] = useState<{ id: string; opener: HTMLButtonElement } | null>(null);
   const latest = historySessions.find(s => s.injected_method && !s.failure && !s.held_reason);
@@ -62,8 +58,6 @@ export function HomeView({ cleanupDial, cleanupPending, doctor, modelReady, shor
         </button>
       </section>}
       {modelReady && toolbar}
-      <HeldCards entries={heldUtterances} onRecover={onRecoverHeld}
-        onDiscard={onDiscardHeld} allowRetry={allowTeaching} />
       <div className="ls-layout">
         {children}
         <div className="ls-inspector">

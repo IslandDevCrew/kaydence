@@ -1,12 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauriRuntime, type CapsuleStateSnapshot } from "../types/ipc";
 import { MicrophonePicker } from "./MicrophonePicker";
 
-type Input = {
-  paused: boolean; device: string; received: boolean; speech: boolean;
-  elapsed_ms: number; stalled: boolean; fault: boolean; dropped_input_samples: number;
-};
+import { useMicrophoneStatus } from "./useMicrophoneStatus";
+type Input = NonNullable<ReturnType<typeof useMicrophoneStatus>>;
 type Result = { raw: string; light: string };
 
 function describe(input: Input) {
@@ -31,12 +29,16 @@ export function MicrophoneBar({ capsule, ready, onSuccess }: {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [result, setResult] = useState<Result | null>(null);
-  const [status, setStatus] = useState<{ token: string; input: Input } | null>(null);
   const session = useRef("");
   const generation = useRef(0);
   const recording = capsule.state === "listening";
-  const token = practice || (recording ? capsule.utteranceId : "");
-  const input = status?.token === token ? status?.input : null;
+  const practiceEnded = useCallback(() => {
+    if (session.current !== practice) return;
+    session.current = "";
+    setPractice("");
+    setMessage("Practice ended. Try a shorter sentence.");
+  }, [practice]);
+  const input = useMicrophoneStatus(native ? practice : "", practiceEnded);
 
   useEffect(() => {
     const release = () => {
@@ -52,32 +54,6 @@ export function MicrophoneBar({ capsule, ready, onSuccess }: {
     return () => { window.removeEventListener("blur", clear); release(); };
   }, []);
 
-  useEffect(() => {
-    if (!native || !token) return;
-    let stopped = false;
-    let timer: number;
-    async function check() {
-      try {
-        const next = await invoke<Input | null>("microphone_status", { token });
-        if (stopped) return;
-        if (!next) {
-          setStatus(null);
-          if (session.current === token) {
-            session.current = "";
-            setPractice("");
-            setMessage("Practice ended. Try a shorter sentence.");
-          }
-          return;
-        }
-        setStatus({ token: token!, input: next });
-      } catch {
-        if (!stopped) setStatus(null);
-      }
-      if (!stopped) timer = window.setTimeout(check, 200);
-    }
-    void check();
-    return () => { stopped = true; window.clearTimeout(timer); };
-  }, [native, token]);
 
   async function togglePractice(cancel = false) {
     setMessage(""); setResult(null);
@@ -107,32 +83,22 @@ export function MicrophoneBar({ capsule, ready, onSuccess }: {
     }
   }
 
-  async function pause() {
-    if (!token || !input || practice) return;
-    setMessage("");
-    try {
-      await invoke("pause_dictation", { token, paused: !input.paused });
-    } catch { setMessage("Could not change the recording. Check the microphone status."); }
-  }
+  if (recording && !practice) return null;
 
   return (
     <section className="ls-mic" aria-label="Microphone check">
       <div className="ls-mic-row">
         <div>
-          <strong role="status">{input ? describe(input) : recording || practice ? "Connecting microphone…" :
+          <strong role="status">{input ? describe(input) : practice ? "Connecting microphone…" :
             busy ? "Checking…" : native ? "Check your microphone" : "Mic check · sample"}</strong>
           <span>{input ? input.device : !native ? "Preview only · microphone off" :
-            recording ? "Dictation in progress" : practice ? "Speak a sentence, then finish." :
+            practice ? "Speak a sentence, then finish." :
             ready ? "Practice privately. No insertion or history." : "Choose a local model to practice."}</span>
         </div>
         {practice && <span>{Math.max(0, 30 - Math.floor((input?.elapsed_ms ?? 0) / 1000))}s left</span>}
-        {recording && !practice ?
-          <button className="kd-btn" disabled={!input || input.fault} onClick={() => void pause()}>
-            {input?.paused ? "Resume" : "Pause"}
-          </button> :
-          <button className="kd-btn" disabled={busy || (native && !practice && !ready)} onClick={() => void togglePractice()}>
+        <button className="kd-btn" disabled={busy || (native && !practice && !ready)} onClick={() => void togglePractice()}>
             {practice ? "Finish" : native ? "Try mic" : "View sample"}
-          </button>}
+          </button>
         {practice && <button className="ls-link" onClick={() => void togglePractice(true)}>Cancel</button>}
       </div>
       {native && !recording && !practice && <MicrophonePicker

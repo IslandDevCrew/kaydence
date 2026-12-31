@@ -1298,12 +1298,24 @@ fn pin_listening_view(
     window: tauri::WebviewWindow,
     enabled: bool,
     restore: Option<[u32; 2]>,
+    review: Option<bool>,
 ) -> Result<[u32; 2], String> {
     #[cfg(desktop)]
     {
         let size = window.inner_size().map_err(|e| e.to_string())?;
         let scale = window.scale_factor().map_err(|e| e.to_string())?;
         let prior = size.to_logical::<u32>(scale);
+        // Reviewing a held draft only changes height. Keep the original restore
+        // size and never change focus or the pin state on a review transition.
+        if let Some(open) = review {
+            window
+                .set_size(tauri::LogicalSize::new(
+                    560_u32,
+                    if open { 420 } else { 160 },
+                ))
+                .map_err(|e| e.to_string())?;
+            return Ok([prior.width, prior.height]);
+        }
         let [width, height] = if enabled {
             [560, 160]
         } else {
@@ -1320,7 +1332,7 @@ fn pin_listening_view(
     }
     #[cfg(not(desktop))]
     {
-        let _ = (window, enabled, restore);
+        let _ = (window, enabled, restore, review);
         Err("Requires a desktop window".into())
     }
 }

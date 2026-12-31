@@ -1,5 +1,6 @@
 import { ListeningPanel, savedView, type ListeningView } from "./components/Listening";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
+import { HeldCards } from "./components/HeldCards";
 import { CapsuleHud } from "./components/CapsuleHud";
 import { NavRail } from "./components/NavRail";
 import { sectionKey } from "./components/sectionKeys";
@@ -81,6 +82,11 @@ export function App(): JSX.Element {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [capsule, setCapsule] = useState<CapsuleStateSnapshot>({ state: "idle" });
   const [heldUtterances, setHeldUtterances] = useState<HeldUtteranceDto[]>([]);
+  const [heldUnavailable, setHeldUnavailable] = useState(false);
+  const [review, setReview] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const heldVersion = useRef(0);
+  const [changingLayout, setChangingLayout] = useState(false);
   const [lexicon, setLexicon] = useState<LexiconEntryDto[]>([]);
   const [doctor, setDoctor] = useState<SystemDoctorReport | null>(null);
   const [historySessions, setHistorySessions] = useState<HistorySession[]>([]);
@@ -122,11 +128,78 @@ export function App(): JSX.Element {
     try { localStorage.setItem("kd-listening-view", next); } catch { /* session only */ }
   }
 
-  async function pin(): Promise<void> {
+  // All reads share one generation. Even a successful old read cannot bring
+  // back a discarded draft or clear a newer failure.
+  const refreshHeld = useCallback(async () => {
+    const version = ++heldVersion.current;
     try {
+      const entries = await fetchHeldUtterances();
+      if (version !== heldVersion.current) return;
+      setHeldUtterances(entries);
+      setHeldUnavailable(false);
+      if (!entries.length) setReview(false);
+      return entries.length > 0 ? version : undefined;
+    } catch {
+      if (version !== heldVersion.current) return;
+      setHeldUnavailable(true);
+      setReview(false);
+    }
+  }, []);
+
+  const reviewing = review && connected && !heldUnavailable && !!doctor && !doctor.secureInputActive &&
+    !["arming", "listening", "processing", "refused", "model_loading"].includes(capsule.state);
+
+  // Serialize resize requests. Review may close while a compositor is still
+  // applying the previous resize. Never overwrite the original restore size.
+  const layout = useRef(Promise.resolve());
+  const lastLayout = useRef(false);
+  async function pin(): Promise<void> {
+    if (changingLayout) return;
+    setChangingLayout(true);
+    try {
+      await layout.current;
       const size = await pinListeningView(!restore, restore);
       setRestore(restore ? null : size);
     } catch { setNotice("This desktop could not change the window layout."); }
+    finally { setChangingLayout(false); }
+  }
+
+  useEffect(() => {
+    if (!reviewing) setReview(false);
+    if (lastLayout.current === reviewing) return;
+    lastLayout.current = reviewing;
+    if (restore) {
+      layout.current = layout.current.then(async () => {
+        try { await pinListeningView(true, null, reviewing); }
+        catch { setNotice("Couldn’t resize the strip. Resize this window manually."); }
+      });
+    }
+    if (!reviewing && document.hasFocus()) {
+      document.querySelector<HTMLButtonElement>(".voice-review, .ls-pin")?.focus({ preventScroll: true });
+    }
+  }, [reviewing, restore]);
+
+  async function openReview() {
+    if (heldUnavailable) { await refreshHeld(); return; }
+    if (!connected || changingLayout) return;
+    // A click is permission to review the current receipt only. A newly
+    // started capture, a newer read or a failed check supersedes the click.
+    const sequence = lastEvent.current;
+    const [version, latest, report] = await Promise.all([
+      refreshHeld(), fetchCapsuleState(), refreshDoctor(),
+    ]);
+    if (!version || version !== heldVersion.current || sequence !== lastEvent.current) return;
+    if (!latest || !report) {
+      setNotice("Couldn’t verify the desktop state. Try Review again.");
+      return;
+    }
+    setCapsule(latest);
+    if (report.secureInputActive) {
+      setNotice("Switch away from protected input before reviewing drafts.");
+      return;
+    }
+    setNotice("");
+    setReview(true);
   }
 
   useEffect(() => {
@@ -157,49 +230,68 @@ export function App(): JSX.Element {
     // slower response must not undo a successful practice check or rebind.
     const request = ++doctorRequest.current;
     const report = await fetchSystemDoctorReport(osSkin);
-    if (request === doctorRequest.current) setDoctor(report);
+    if (request !== doctorRequest.current) return null;
+    setDoctor(report);
+    return report;
   }, [osSkin]);
 
   const refreshAll = useCallback(async () => {
     const sequence = lastEvent.current;
-    const [snap, cap, held, lex, hist, audit] = await Promise.all([
+    const [snap, cap, lex, hist, audit] = await Promise.all([
       fetchAppSnapshot(),
       fetchCapsuleState(),
-      fetchHeldUtterances(),
       fetchPersonalLexicon(),
       fetchRecentHistory(8),
       fetchConductorAuditLog(),
     ]);
     setSnapshot(current => current ?? snap);
-    if (sequence === lastEvent.current) setCapsule(cap);
-    setHeldUtterances(held);
+    if (cap && sequence === lastEvent.current) setCapsule(cap);
     setLexicon(lex);
     setHistorySessions(hist);
     setAuditLog(audit);
   }, []);
 
   useEffect(() => {
+    void refreshHeld();
     void refreshAll().catch(() => setNotice("Could not load local desktop data."));
-  }, [refreshAll]);
+  }, [refreshAll, refreshHeld]);
 
   // Subscribe to live Tauri session-state stream + auto-poll doctor on window focus
   useEffect(() => {
     let disposed = false;
     void refreshDoctor();
     let unlisten: (() => void) | null = null;
-    void subscribeSessionState((next) => {
-      if (disposed) return;
-      lastEvent.current++;
-      setCapsule(next);
-      if (next.state === "delivered" || next.state === "held" || next.state === "refused" || next.state === "error") {
-        void refreshDoctor();
-        void fetchHeldUtterances().then(setHeldUtterances);
-        void fetchRecentHistory(8).then(setHistorySessions);
-      }
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    });
+    let retry: number | undefined;
+    const connect = () => {
+      void subscribeSessionState((next) => {
+        if (disposed) return;
+        lastEvent.current++;
+        if (["arming","listening","processing","refused","model_loading"].includes(next.state)) setReview(false);
+        setCapsule(next);
+        if (next.state === "delivered" || next.state === "held" || next.state === "refused" || next.state === "error") {
+          void refreshDoctor();
+          void refreshHeld();
+          void fetchRecentHistory(8).then(setHistorySessions);
+        }
+      }).then((fn) => {
+        if (disposed) fn();
+        else {
+          unlisten = fn;
+          setConnected(true);
+          // Reconcile anything that changed between startup and subscription.
+          const sequence = ++lastEvent.current;
+          void fetchCapsuleState().then(next => {
+            if (next && !disposed && sequence === lastEvent.current) setCapsule(next);
+          });
+          void refreshHeld();
+        }
+      }).catch(() => {
+        if (disposed) return;
+        setConnected(false);
+        retry = window.setTimeout(connect, 3000);
+      });
+    };
+    connect();
 
     const onWindowFocus = () => {
       if (!settingsLock.current) void refreshDoctor();
@@ -207,17 +299,18 @@ export function App(): JSX.Element {
     window.addEventListener("focus", onWindowFocus);
     return () => {
       disposed = true;
+      window.clearTimeout(retry);
       doctorRequest.current++;
       unlisten?.();
       window.removeEventListener("focus", onWindowFocus);
     };
-  }, [refreshDoctor]);
+  }, [refreshDoctor, refreshHeld]);
 
   // Keyboard navigation: Alt+1..5 switches views, Alt+T cycles Dark/Light
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = sectionKey(e, detectedOs);
-      if (!target || document.querySelector("dialog[open]")) return;
+      if (!target || reviewing || restore || document.querySelector("dialog[open]")) return;
       if (e.target instanceof Element && e.target.closest(
         "input, textarea, select, [contenteditable], [role=textbox], [role=combobox]",
       )) return;
@@ -230,7 +323,7 @@ export function App(): JSX.Element {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [detectedOs]);
+  }, [detectedOs, reviewing, restore]);
 
   async function handleRecoverHeld(id: string, action: "keep" | "copy" | "insert"): Promise<void> {
     try {
@@ -248,11 +341,10 @@ export function App(): JSX.Element {
 
   async function refreshRecovery(changed: string | null) {
     const sequence = lastEvent.current;
-    const [held, latest, history] = await Promise.all([
-      fetchHeldUtterances(), fetchCapsuleState(), changed ? fetchRecentHistory(8) : null,
+    const [, latest, history] = await Promise.all([
+      refreshHeld(), fetchCapsuleState(), changed ? fetchRecentHistory(8) : null,
     ]);
-    if (sequence === lastEvent.current) setCapsule(latest);
-    setHeldUtterances(held);
+    if (latest && sequence === lastEvent.current) setCapsule(latest);
     if (history) {
       setHistorySessions(history);
       setActiveAudio(current => current?.sessionId === changed ? null : current);
@@ -361,8 +453,8 @@ export function App(): JSX.Element {
     disabled={switching || !!pending || ["arming", "listening", "processing", "model_loading"].includes(capsule.state)} />;
 
   return (
-    <div className="kd-shell" data-os={osSkin} data-pinned={Boolean(restore)}>
-      {!restore && <NavRail
+    <div className="kd-shell" data-os={osSkin} data-pinned={Boolean(restore)} data-review={reviewing}>
+      {!restore && !reviewing && <NavRail
         activeSection={activeSection}
         appName={appName}
         engineLabel={engineLabel}
@@ -375,7 +467,9 @@ export function App(): JSX.Element {
       />}
 
       <div className="kd-stage">
-        <CapsuleHud
+        {!reviewing && <CapsuleHud
+          os={osSkin} heldCount={heldUtterances.length} onReview={openReview}
+          changingLayout={changingLayout || !connected} heldUnavailable={heldUnavailable}
           capsule={capsule}
           hotkeyLabel={speechReady ? hotkeyDisplay : "Check shortcut"}
           view={view} enabled={enabled} pinned={Boolean(restore)} toggle={toggle}
@@ -384,15 +478,20 @@ export function App(): JSX.Element {
           onKeepRefused={() => void handleKeepRefused()}
           onDiscardRefused={() => void handleDiscardRefused()}
           onNavigate={setActiveSection}
-        />
+        />}
+        {!connected && <div role="status" className="ls-notice">Connecting to dictation status…</div>}
 
         {notice && <div role="status" className="ls-notice">{notice} <button className="ls-link" onClick={() => setNotice("")}>Dismiss</button></div>}
-        {!restore && rules.canUndo && <div className="ls-undo" role="status">
+        <HeldCards appName={appName} os={osSkin} pinned={Boolean(restore)}
+          open={reviewing} onOpenChange={setReview} entries={heldUtterances}
+          allowRetry={connected && ["idle", "delivered", "held"].includes(capsule.state) && !pending}
+          onRecover={handleRecoverHeld} onDiscard={handleDiscardHeld} />
+        {!reviewing && !restore && rules.canUndo && <div className="ls-undo" role="status">
           <span>Lexicon rule saved</span>
           <button className="ls-link" disabled={rules.editor.busy} onClick={() => void rules.undo()}>Undo</button>
           <button className="ls-link" onClick={rules.dismiss}>Dismiss</button>
         </div>}
-        {!restore && <main className="kd-content">
+        {!reviewing && !restore && <main className="kd-content">
           {activeSection === "home" && (
             <HomeView
               toolbar={<MicrophoneBar capsule={capsule} ready={speechReady} onSuccess={() => void refreshDoctor()} />}
@@ -402,7 +501,6 @@ export function App(): JSX.Element {
               doctor={doctor}
               modelReady={speechReady}
               shortcutError={activeDoctor?.hotkeyRegistered ? null : firstRun.hotkey_registration_error}
-              heldUtterances={heldUtterances}
               historySessions={historySessions}
               hotkeyDisplay={hotkeyDisplay}
               toggle={toggle}
@@ -411,8 +509,6 @@ export function App(): JSX.Element {
               onCycleHotkey={() => void handleCycleHotkey()}
               onCleanupChange={(dial: CleanupDial) => void changeSetting("settings", () => updateCleanupDial(dial),
                 "Couldn’t change cleanup. Finish recording and try again.")}
-              onRecoverHeld={handleRecoverHeld}
-              onDiscardHeld={(id) => void handleDiscardHeld(id)}
               onNavigate={setActiveSection}
             >
               <ListeningPanel view={view} change={v => void changeView(v)}
@@ -429,7 +525,7 @@ export function App(): JSX.Element {
             <DoctorView
               doctor={doctor}
               osSkin={osSkin}
-              onRefreshDoctor={refreshDoctor}
+              onRefreshDoctor={async () => { await refreshDoctor(); }}
               onOpenOsSettings={openOsPermissionSettings}
               onExportDiagnostics={() =>
                 exportRedactedDiagnostics(osSkin, snapshot.settings.cleanup.default_dial)
@@ -487,7 +583,7 @@ export function App(): JSX.Element {
                 try {
                   setHistorySessions(await removeHistorySession(sessionId));
                   setActiveAudio(null);
-                  setHeldUtterances(await fetchHeldUtterances());
+                  await refreshHeld();
                   setCapsule(c => c.utteranceId === sessionId ? { state: "idle" } : c);
                   setHistoryNote("Session deleted.");
                 } catch { setHistoryNote("Could not delete this session. Finish dictating and retry."); }
@@ -496,6 +592,8 @@ export function App(): JSX.Element {
                 try {
                   const result = await purgeAllHistory();
                   setHistorySessions([]);
+                  heldVersion.current++;
+                  setHeldUnavailable(false);
                   setHeldUtterances([]);
                   setActiveAudio(null);
                   setHistoryNote(result);

@@ -128,6 +128,7 @@ export function HistorySettingsView({
           ) : (
             sessions.map((session) => {
               const isSecure = session.held_reason === "secure_field";
+              const concealed = Boolean(session.held_reason);
               const displayed = showRaw
                 ? (session.raw_text ?? session.clean_text)
                 : (session.clean_text ?? session.raw_text);
@@ -174,7 +175,7 @@ export function HistorySettingsView({
                     </span>
                   </div>
 
-                  {isSecure ? (
+                  {concealed ? (
                     <div
                       style={{
                         fontSize: "var(--text-xs)",
@@ -185,7 +186,7 @@ export function HistorySettingsView({
                       }}
                     >
                       <UiIcon name="lock" />
-                      <span>Text hidden for this protected field.</span>
+                      <span>{isSecure ? "Text hidden for this protected field." : "Draft hidden. Open Review held to see it."}</span>
                     </div>
                   ) : (
                     <div style={{ fontSize: "var(--text-sm)", overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>
@@ -195,21 +196,21 @@ export function HistorySettingsView({
                   {session.failure?.stage === "inject" && !isSecure &&
                     <span className="ls-quiet">Check the destination before reusing this text. Some words may already be there.</span>}
 
-                  {activeAudio?.sessionId === session.id ? (
+                  {!concealed && activeAudio?.sessionId === session.id ? (
                     <audio controls preload="metadata" style={{ width: "100%", height: "30px" }}>
                       <source src={activeAudio.src} type={activeAudio.mimeType} />
                     </audio>
                   ) : null}
 
                   <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                    {!isSecure && displayed && <button type="button" className="kd-btn"
+                    {!concealed && displayed && <button type="button" className="kd-btn"
                       style={{ minHeight: "24px" }}
                       onClick={async () => {
                         try { await navigator.clipboard.writeText(displayed); setCopyStatus("Copied the displayed text."); }
                         catch { setCopyStatus("Couldn’t copy. Select the text and use your usual copy shortcut."); }
                         window.setTimeout(() => setCopyStatus(""), 2500);
                       }}>Copy text</button>}
-                    {session.audio_path ? (
+                    {!concealed && session.audio_path ? (
                       <button
                         type="button"
                         className="kd-btn"
@@ -219,14 +220,14 @@ export function HistorySettingsView({
                         Play WAV
                       </button>
                     ) : null}
-                    <button
+                    {!concealed && <button
                       type="button"
                       className="kd-btn"
                       style={{ minHeight: "24px" }}
                       onClick={() => void onExportSession(session.id)}
                     >
                       Export
-                    </button>
+                    </button>}
                     <button
                       type="button"
                       className="kd-btn"

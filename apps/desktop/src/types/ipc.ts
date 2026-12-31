@@ -588,12 +588,12 @@ export async function fetchAppSnapshot(): Promise<AppSnapshot> {
   return invoke<AppSnapshot>("app_snapshot");
 }
 
-export async function fetchCapsuleState(): Promise<CapsuleStateSnapshot> {
+export async function fetchCapsuleState(): Promise<CapsuleStateSnapshot | null> {
   if (!isTauri()) return structuredClone(previewCapsule);
   try {
     return await invoke<CapsuleStateSnapshot>("get_capsule_state");
   } catch {
-    return { state: "idle" };
+    return null;
   }
 }
 
@@ -603,22 +603,12 @@ export async function subscribeSessionState(
   if (!isTauri()) {
     return () => {};
   }
-  try {
-    return await listen<CapsuleStateSnapshot>("kaydence://session-state", (event) => {
-      onUpdate(event.payload);
-    });
-  } catch {
-    return () => {};
-  }
+  return listen<CapsuleStateSnapshot>("kaydence://session-state", event => onUpdate(event.payload));
 }
 
 export async function fetchHeldUtterances(): Promise<HeldUtteranceDto[]> {
   if (!isTauri()) return structuredClone(previewHeld);
-  try {
-    return await invoke<HeldUtteranceDto[]>("list_held_utterances");
-  } catch {
-    return [];
-  }
+  return invoke<HeldUtteranceDto[]>("list_held_utterances");
 }
 
 export async function recoverHeldUtterance(
@@ -1035,7 +1025,8 @@ export async function setLivePreview(enabled: boolean): Promise<boolean> {
 export async function pinListeningView(
   enabled: boolean,
   restore: [number, number] | null,
+  review?: boolean,
 ): Promise<[number, number]> {
   if (!isTauri()) return [900, 600];
-  return invoke<[number, number]>("pin_listening_view", { enabled, restore });
+  return invoke<[number, number]>("pin_listening_view", { enabled, restore, review });
 }

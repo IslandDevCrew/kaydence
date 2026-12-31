@@ -8,7 +8,7 @@ const views = {
   words: ["Words", "New words fade in as the draft changes."],
   phrases: ["Phrases", "Read in short groups with fewer visual changes."],
   focus: ["Focus", "Keep just the latest five words in view."],
-  split: ["Split", "Repeated words above. The changing ending below."],
+  split: ["Split", "Separate repeated words from the changing ending."],
   compact: ["Compact", "Hide draft text and keep a small listening indicator."],
 } as const;
 export type ListeningView = keyof typeof views;
