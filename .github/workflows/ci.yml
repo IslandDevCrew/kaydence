@@ -127,7 +127,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf \
-            libfuse2 file clang libclang-dev cmake libarchive-tools
+            libfuse2 file clang libclang-dev cmake libarchive-tools xvfb dbus-x11 xauth at-spi2-core
       - name: install workspace deps
         run: pnpm install --frozen-lockfile
       - name: install pinned Tauri CLI (--ignore-scripts, no npx --yes)
@@ -142,13 +142,29 @@ jobs:
           "$RUNNER_TEMP/tauri-cli/node_modules/.bin/tauri" build \
             --features asr-whisper --bundles deb,rpm,appimage
       - name: payload gate
-        run: bash scripts/check-linux-packages.sh target/release/bundle --require-appimage
+        run: bash scripts/check-linux-packages.sh target/release/bundle --require-all
       - name: portable x86 ISA baseline gate (K-21)
         shell: bash
+        run: bash scripts/verify-x86-isa-baseline.sh target/release
+      - name: check packaged Linux navigation, control socket and profile ownership
+        run: xvfb-run -a dbus-run-session -- bash tests/linux-desktop-smoke.sh target/release/bundle/deb
+      - name: build offline test tools separately from the installers
+        shell: bash
         run: |
-          if [ -x scripts/verify-x86-isa-baseline.sh ]; then
-            bash scripts/verify-x86-isa-baseline.sh target
-          fi
+          cargo build --locked --release --features custom-protocol,asr-whisper \
+            --bin reference-bench --example speech_eval --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cd target/release
+          sha256sum reference-bench examples/speech_eval > SHA256SUMS
+      - name: upload Linux x64 test tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaydence-linux-x64-test-${{ github.sha }}
+          path: |
+            target/release/reference-bench
+            target/release/examples/speech_eval
+            target/release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
       - name: upload installers
         uses: actions/upload-artifact@v4
         with:
@@ -241,6 +257,9 @@ jobs:
       - name: typecheck + lint
         shell: bash
         run: bash scripts/check-frontend.sh
+      - name: listening and model setup contracts
+        shell: bash
+        run: node --experimental-strip-types --test apps/desktop/src/components/*.test.mjs
       - name: macOS build/run harness contract
         if: runner.os == 'macOS'
         shell: bash
@@ -282,33 +301,59 @@ jobs:
           GGML_AVX512_VBMI: "OFF"
           GGML_AVX512_VNNI: "OFF"
           GGML_AVX512_BF16: "OFF"
+          # Ninja exposes every MSVC object rule before Cargo can race a partial tlog.
+          CMAKE_GENERATOR: Ninja
           CMAKE_C_FLAGS_RELEASE: "/nologo /MD /O2 /Ob2 /DNDEBUG /Brepro /W0"
           CMAKE_CXX_FLAGS_RELEASE: "/nologo /MD /O2 /Ob2 /DNDEBUG /utf-8 /EHsc /Brepro /W0"
         run: |
-          $output = Join-Path $env:GITHUB_WORKSPACE "ops\mission\evidence\windows-webview-proof"
+          $output = Join-Path $env:GITHUB_WORKSPACE "target\windows-webview-proof"
           $null = New-Item -ItemType Directory -Force -Path $output
           pnpm --filter kaydence-desktop build
           if ($LASTEXITCODE -ne 0) {
             "Frontend build failed with exit code $LASTEXITCODE." | Set-Content (Join-Path $output "build-failure.txt")
             exit $LASTEXITCODE
           }
-          cargo build --locked --release --features custom-protocol,asr-whisper --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo build --locked --release --features custom-protocol,asr-whisper --bin kaydence --bin reference-bench --example speech_eval --manifest-path apps/desktop/src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) {
             "Native release build failed with exit code $LASTEXITCODE." | Set-Content (Join-Path $output "build-failure.txt")
             exit $LASTEXITCODE
           }
+      - name: verify Windows release speech compiler settings
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof == true
+        shell: bash
+        run: |
+          bash scripts/verify-windows-o2.sh target/release
+          bash scripts/verify-x86-isa-baseline.sh target/release
+          cd target/release
+          sha256sum kaydence.exe reference-bench.exe examples/speech_eval.exe > SHA256SUMS
+      # Unsigned test binaries, independent of WebView screen availability.
+      # No release, no secrets, no model downloads and no microphone needed.
+      - name: upload Windows x64 test binaries
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaydence-windows-x64-test-${{ github.sha }}
+          path: |
+            target/release/kaydence.exe
+            target/release/reference-bench.exe
+            target/release/examples/speech_eval.exe
+            target/release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
       - name: capture Windows native WebView proof
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof == true
         shell: pwsh
         run: |
-          ./scripts/windows-webview-proof.ps1 `
+          # Run the managed UIA client on a dedicated MTA thread.
+          powershell.exe -NoLogo -NoProfile -NonInteractive -Mta -File ./scripts/windows-webview-proof.ps1 `
             -ExecutablePath "target\release\kaydence.exe" `
-            -OutputDirectory "ops\mission\evidence\windows-webview-proof"
+            -OutputDirectory "target\windows-webview-proof"
+          exit $LASTEXITCODE
       - name: upload Windows native WebView proof
         if: always() && runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_visual_proof == true
         uses: actions/upload-artifact@v4
         with:
           name: kaydence-windows-webview-proof-${{ github.sha }}
-          path: ops/mission/evidence/windows-webview-proof/**
+          path: target/windows-webview-proof/**
           if-no-files-found: error
           retention-days: 14

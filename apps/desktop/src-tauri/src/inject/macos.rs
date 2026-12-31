@@ -65,6 +65,9 @@ extern "C" {
     #[link_name = "AXIsProcessTrusted"]
     fn ax_is_process_trusted() -> Boolean;
 
+    #[link_name = "AXUIElementGetTypeID"]
+    fn axui_element_get_type_id() -> CFTypeID;
+
     #[link_name = "AXUIElementCreateSystemWide"]
     fn axui_element_create_system_wide() -> AXUIElementRef;
 
@@ -124,6 +127,9 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    #[link_name = "CFEqual"]
+    fn cf_equal(first: CFTypeRef, second: CFTypeRef) -> Boolean;
+
     #[link_name = "CFGetTypeID"]
     fn cf_get_type_id(cf: CFTypeRef) -> CFTypeID;
 
@@ -161,7 +167,9 @@ extern "C" {
 }
 
 #[derive(Debug, Default)]
-pub struct MacOsTextInjector;
+pub struct MacOsTextInjector {
+    destination: super::Destination,
+}
 
 pub fn accessibility_permission_ready() -> bool {
     // Preflight only; prompting remains owned by the first-run UI/settings path.
@@ -210,19 +218,35 @@ pub fn platform_permission_proofs() -> Vec<PlatformPermissionProof> {
 }
 
 impl TextInjector for MacOsTextInjector {
+    fn capture_window(&self) -> super::WindowBinding {
+        super::WindowBinding::capture()
+    }
+
+    fn bind_destination(
+        &mut self,
+        target: Option<&crate::events::AppRef>,
+        window: &super::WindowBinding,
+    ) {
+        self.destination.bind(target, window);
+    }
+
     fn caps(&self) -> InjectorCaps {
+        self.checked_caps(super::UnknownFieldPolicy::Lenient)
+            .unwrap_or(InjectorCaps::NONE)
+    }
+
+    fn checked_caps(&self, _: super::UnknownFieldPolicy) -> Result<InjectorCaps, InjectError> {
         if is_secure_event_input_enabled() {
-            return InjectorCaps {
-                native_text_insert: false,
-                keystroke: KeystrokeChannel::None,
-                clipboard: false,
-            };
+            return Err(InjectError::SecureField);
         }
         let element = focused_ax_element();
         let focused_kind = element
             .as_ref()
             .map(|element| element.field_kind())
             .unwrap_or(FieldKind::NoTarget);
+        if focused_kind == FieldKind::Secure {
+            return Err(InjectError::SecureField);
+        }
         let native_text_insert = focused_kind == FieldKind::Editable
             && element
                 .as_ref()
@@ -233,11 +257,11 @@ impl TextInjector for MacOsTextInjector {
             KeystrokeChannel::None
         };
 
-        InjectorCaps {
+        Ok(InjectorCaps {
             native_text_insert,
             keystroke,
             clipboard: focused_kind == FieldKind::Editable,
-        }
+        })
     }
 
     fn focused_field(&self) -> FieldKind {
@@ -251,108 +275,101 @@ impl TextInjector for MacOsTextInjector {
 
     fn insert_native(&mut self, text: &str) -> Result<(), InjectError> {
         if is_secure_event_input_enabled() {
-            return Err(InjectError(
-                "macOS native insert refused: Secure Event Input is active".to_string(),
-            ));
+            return Err(InjectError::SecureField);
         }
-        let Some(element) = focused_ax_element() else {
-            return Err(InjectError(
-                "macOS Accessibility focused element unavailable".to_string(),
-            ));
-        };
+        let element = focused_ax_element().ok_or(InjectError::Unavailable)?;
 
         match element.field_kind() {
             FieldKind::Editable => {}
-            FieldKind::Secure => {
-                return Err(InjectError(
-                    "macOS native insert refused: secure field focused".to_string(),
-                ));
-            }
+            FieldKind::Secure => return Err(InjectError::SecureField),
             FieldKind::NoTarget | FieldKind::Unknown => {
-                return Err(InjectError(
-                    "macOS native insert refused: no editable field focused".to_string(),
-                ));
+                return Err(InjectError::Unavailable);
             }
         }
 
         if !element.is_attribute_settable(ATTR_SELECTED_TEXT) {
-            return Err(InjectError(
-                "macOS focused field does not support AXSelectedText insertion".to_string(),
-            ));
+            return Err(InjectError::Unavailable);
         }
 
-        let attribute = OwnedCfString::new(ATTR_SELECTED_TEXT)?;
-        let value = OwnedCfString::new(text)?;
+        let attribute =
+            OwnedCfString::new(ATTR_SELECTED_TEXT).map_err(|_| InjectError::Unavailable)?;
+        let value = OwnedCfString::new(text).map_err(|_| InjectError::Unavailable)?;
+        let current = require_editable_focus(&self.destination)?;
+        // An app can have two editable elements. AX proxies for the same
+        // control need CF equality, not a comparison of pointer addresses.
+        if unsafe { cf_equal(element.element.as_type(), current.element.as_type()) } == 0 {
+            return Err(InjectError::Unavailable);
+        }
         let error = unsafe {
             axui_element_set_attribute_value(element.as_ax(), attribute.as_ref(), value.as_type())
         };
         if error == AX_ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(InjectError(format!(
+            Err(InjectError::Message(format!(
                 "macOS AXSelectedText insert failed: AXError {error}"
             )))
         }
     }
 
     fn synth_text(&mut self, text: &str) -> Result<(), InjectError> {
-        require_editable_focus("macOS CGEvent insert")?;
-        post_unicode_text(text)
+        post_unicode_text(text, &self.destination)
     }
 
     fn paste_clipboard(&mut self, text: &str) -> Result<(), InjectError> {
-        require_editable_focus("macOS clipboard paste")?;
-
-        let snap = snapshot_clipboard()?;
-        if let Err(err) = set_clipboard_text_for_paste(text) {
+        require_editable_focus(&self.destination)?;
+        let snap = snapshot_clipboard().map_err(|_| InjectError::Unavailable)?;
+        require_editable_focus(&self.destination)?;
+        if set_clipboard_text_for_paste(text).is_err() {
             let _ = restore_clipboard(snap);
-            return Err(err);
+            return Err(InjectError::Unavailable);
         }
-
-        let pasted = post_command_v();
+        let pasted = post_command_v(&self.destination);
         thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
         let restored = restore_clipboard(snap);
         pasted.and(restored)
     }
 }
 
-fn require_editable_focus(action: &str) -> Result<(), InjectError> {
+fn require_editable_focus(
+    destination: &super::Destination,
+) -> Result<FocusedAxElement, InjectError> {
     if is_secure_event_input_enabled() {
-        return Err(InjectError(format!(
-            "{action} refused: macOS Secure Event Input is active"
-        )));
+        return Err(InjectError::SecureField);
     }
-    let Some(element) = focused_ax_element() else {
-        return Err(InjectError(format!(
-            "{action} refused: Accessibility focused element unavailable"
-        )));
-    };
+    let element = focused_ax_element().ok_or(InjectError::Unavailable)?;
 
     match element.field_kind() {
-        FieldKind::Editable => Ok(()),
-        FieldKind::Secure => Err(InjectError(format!(
-            "{action} refused: secure field focused"
-        ))),
-        FieldKind::NoTarget | FieldKind::Unknown => Err(InjectError(format!(
-            "{action} refused: no editable field focused"
-        ))),
+        FieldKind::Editable => destination.verify().map(|()| element),
+        FieldKind::Secure => Err(InjectError::SecureField),
+        FieldKind::NoTarget | FieldKind::Unknown => Err(InjectError::Unavailable),
     }
 }
 
-fn post_unicode_text(text: &str) -> Result<(), InjectError> {
-    for chunk in utf16_event_chunks(text, MAX_UNICHARS_PER_EVENT) {
-        require_editable_focus("macOS CGEvent chunk")?;
-        post_unicode_chunk(&chunk)?;
+fn post_unicode_text(text: &str, destination: &super::Destination) -> Result<(), InjectError> {
+    for (index, chunk) in utf16_event_chunks(text, MAX_UNICHARS_PER_EVENT)
+        .into_iter()
+        .enumerate()
+    {
+        post_unicode_chunk(&chunk, destination).map_err(|err| {
+            if index == 0 {
+                err
+            } else {
+                err.after_partial_send()
+            }
+        })?;
     }
     Ok(())
 }
 
-fn post_unicode_chunk(chunk: &[u16]) -> Result<(), InjectError> {
+fn post_unicode_chunk(chunk: &[u16], destination: &super::Destination) -> Result<(), InjectError> {
     if chunk.is_empty() {
         return Ok(());
     }
 
-    let key_down = create_keyboard_event(true)?;
+    let key_down = create_keyboard_event(true).map_err(|_| InjectError::Unavailable)?;
+    let key_up = create_keyboard_event(false).map_err(|_| InjectError::Unavailable)?;
+    require_editable_focus(destination)?;
     unsafe {
         cg_event_keyboard_set_unicode_string(
             key_down.as_event(),
@@ -362,7 +379,6 @@ fn post_unicode_chunk(chunk: &[u16]) -> Result<(), InjectError> {
         cg_event_post(CG_HID_EVENT_TAP, key_down.as_event());
     }
 
-    let key_up = create_keyboard_event(false)?;
     unsafe {
         cg_event_post(CG_HID_EVENT_TAP, key_up.as_event());
     }
@@ -374,17 +390,21 @@ fn create_keyboard_event(key_down: bool) -> Result<OwnedCfType, InjectError> {
     let event = unsafe {
         cg_event_create_keyboard_event(ptr::null(), CG_UNICODE_KEY_CODE, key_down) as CFTypeRef
     };
-    OwnedCfType::new(event)
-        .ok_or_else(|| InjectError("macOS CGEvent keyboard event could not be created".to_string()))
+    OwnedCfType::new(event).ok_or_else(|| {
+        InjectError::Message("macOS CGEvent keyboard event could not be created".to_string())
+    })
 }
 
-fn post_command_v() -> Result<(), InjectError> {
-    let key_down = create_key_event_with_flags(CG_V_KEY_CODE, true, CG_COMMAND_FLAG)?;
+fn post_command_v(destination: &super::Destination) -> Result<(), InjectError> {
+    let key_down = create_key_event_with_flags(CG_V_KEY_CODE, true, CG_COMMAND_FLAG)
+        .map_err(|_| InjectError::Unavailable)?;
+    let key_up = create_key_event_with_flags(CG_V_KEY_CODE, false, CG_COMMAND_FLAG)
+        .map_err(|_| InjectError::Unavailable)?;
+    require_editable_focus(destination)?;
     unsafe {
         cg_event_post(CG_HID_EVENT_TAP, key_down.as_event());
     }
 
-    let key_up = create_key_event_with_flags(CG_V_KEY_CODE, false, CG_COMMAND_FLAG)?;
     unsafe {
         cg_event_post(CG_HID_EVENT_TAP, key_up.as_event());
     }
@@ -400,7 +420,7 @@ fn create_key_event_with_flags(
     let event =
         unsafe { cg_event_create_keyboard_event(ptr::null(), key_code, key_down) as CFTypeRef };
     let event = OwnedCfType::new(event).ok_or_else(|| {
-        InjectError("macOS CGEvent keyboard event could not be created".to_string())
+        InjectError::Message("macOS CGEvent keyboard event could not be created".to_string())
     })?;
     unsafe {
         cg_event_set_flags(event.as_event(), flags);
@@ -483,7 +503,7 @@ fn restore_clipboard(snapshot: MacOsClipboardSnapshot) -> Result<(), InjectError
         if pasteboard.writeObjects(&writing_array) {
             Ok(())
         } else {
-            Err(InjectError(
+            Err(InjectError::Message(
                 "macOS clipboard restore writeObjects failed".to_string(),
             ))
         }
@@ -499,7 +519,9 @@ fn set_clipboard_text_plain(text: &str) -> Result<(), InjectError> {
         if pasteboard.setString_forType(&ns_text, string_type) {
             Ok(())
         } else {
-            Err(InjectError("macOS clipboard text write failed".to_string()))
+            Err(InjectError::Message(
+                "macOS clipboard text write failed".to_string(),
+            ))
         }
     })
 }
@@ -512,7 +534,7 @@ fn set_clipboard_text_for_paste(text: &str) -> Result<(), InjectError> {
         let ns_text = NSString::from_str(text);
         let string_type = unsafe { NSPasteboardTypeString };
         if !item.setString_forType(&ns_text, string_type) {
-            return Err(InjectError(
+            return Err(InjectError::Message(
                 "macOS clipboard text write failed before paste".to_string(),
             ));
         }
@@ -535,7 +557,7 @@ fn set_clipboard_text_for_paste(text: &str) -> Result<(), InjectError> {
         if pasteboard.writeObjects(&array) {
             Ok(())
         } else {
-            Err(InjectError(
+            Err(InjectError::Message(
                 "macOS clipboard writeObjects failed before paste".to_string(),
             ))
         }
@@ -552,7 +574,7 @@ fn build_pasteboard_items(
             let pasteboard_type = NSString::from_str(&flavor.type_id);
             let data = NSData::with_bytes(&flavor.data);
             if !pasteboard_item.setData_forType(&data, &pasteboard_type) {
-                return Err(InjectError(format!(
+                return Err(InjectError::Message(format!(
                     "macOS clipboard restore failed for pasteboard type {}",
                     flavor.type_id
                 )));
@@ -600,6 +622,9 @@ fn classify_ax_focus(role: Option<&str>, subrole: Option<&str>) -> FieldKind {
 
     FieldKind::NoTarget
 }
+
+mod window;
+pub(super) use window::WindowPin;
 
 fn focused_ax_element() -> Option<FocusedAxElement> {
     let system = unsafe { axui_element_create_system_wide() };
@@ -673,7 +698,7 @@ impl OwnedCfString {
         };
 
         if value.is_null() {
-            Err(InjectError(
+            Err(InjectError::Message(
                 "failed to create CoreFoundation string".to_string(),
             ))
         } else {

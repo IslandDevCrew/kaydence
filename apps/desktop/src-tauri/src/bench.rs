@@ -280,7 +280,7 @@ impl TextInjector for BenchInjector {
     }
 
     fn synth_text(&mut self, _text: &str) -> Result<(), InjectError> {
-        Err(InjectError(
+        Err(InjectError::Message(
             "bench injector only exposes native insert".to_string(),
         ))
     }

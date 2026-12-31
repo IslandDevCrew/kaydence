@@ -54,7 +54,7 @@ const KEYMAP_SETTLE: Duration = Duration::from_millis(15);
 /// before focus is checked again — a mere flush let three batches sit queued
 /// in the compositor while focus moved (live-found 2026-09-26: 12 keys went
 /// to the new window).
-const GUARD_EVERY: usize = 4;
+pub(super) const GUARD_EVERY: usize = 4;
 
 /// Maximum bounded wait for physically held modifiers (`SUPER`/`ALT`/`CTRL`) to
 /// release before key 1 is injected (K-11 guard; keeps latency well inside budget).

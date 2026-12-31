@@ -50,14 +50,60 @@ Rules:
 | Stage | Module | Contract |
 |---|---|---|
 | Capture | `audio/` | Mic → ring buffer → WAL file; emits `AudioChunk` |
-| Gate | `audio/` (VAD submodule) | Silero VAD; emits speech-only chunks |
-| Recognize | `engine/` | Chunks → `Partial(text)` stream → `RawFinal(text)` |
+| Gate | `audio/` (VAD submodule) | Energy-based speech detection. Silero remains proposed under ADR-0016. |
+| Preview | `live_preview.rs` | Optional CPU decoder → revisable draft for the main window only (ADR-0028) |
+| Recognize | `engine/` | Joined speech after release → final recognition under ADR-0024 |
 | Clean | `cleanup/` | `RawFinal` + dial + profile → `CleanFinal(text)` |
 | Personalize | `dictionary/` | Term boosting (pre-ASR hints) + post-pass replacement + snippets |
 | Target | `profiles/` | Frontmost-app detection → `AppProfile` (tone, dial override, prompt) |
 | Deliver | `inject/` | `CleanFinal` → focused field; fallback clipboard w/ restore |
 | Remember | `history/` | Persist session row: audio path, raw, clean, app, timings |
 | Configure | `settings/` | Single source of config truth; typed; hot-reload |
+
+### Listening views and final delivery
+
+[ADR-0028](decisions/0028-local-dictation-preview.md) allows live drafts for the
+current window. A separate worker reads up to ten seconds of already-written
+audio from the local recovery file. It checks app identity and field eligibility
+before and after decoding. Closing the window or changing the model revokes the
+preview. Stopping capture invalidates late results.
+
+A draft is display-only. The final path alone supplies text for delivery and
+history. Split compares successive recognition results. The separate predictive
+suggestions in ADR-0005 remain future work. A failed segment blocks automatic
+delivery of an incomplete transcript. History expiry uses the database creation
+time, independent of the elapsed session clock.
+
+### Private practice and microphone health
+
+**Try mic** records a separate local sample with a 30-second limit. Only the
+focused main window starts practice. The recording uses a temporary WAV under
+`practice/sessions`. Practice has no delivery target, history writer, clipboard
+action or draft worker. Finish shows Raw and Light side by side. Cancel, loss
+of window focus, close, timeout and quit clear practice. Startup removes
+orphaned practice files separately from normal crash recovery.
+
+Microphone readiness starts with a received input buffer. A sustained input
+stall, stream error or sample loss blocks automatic delivery. Pause discards
+incoming audio while leaving the device open. The first packet after resuming
+is also discarded to avoid writing buffered audio from the pause. Switching
+focus to control dictation may cause a Held result, as with any focus change.
+
+Before recognition, a local acoustic screen looks for nearby voiced frames
+with changing amplitude and waveform. Uncertain non-silent audio stays
+recoverable in ordinary history, subject to secure-field refusal and retention.
+This heuristic can miss whispers or admit changing background sounds. It
+does not identify the speaker. No extra model, network or permission is used.
+
+### Personal corrections and destination preferences
+
+A user can teach a correction from the last sent text, then undo the last
+edit. The editor checks that the saved rule still matches before undoing.
+Model changes rebuild the recognizer with the current enabled dictionary.
+App cleanup preferences store an existing app name and exact identifier.
+Raw and Light apply from the next capture. Default removes an override.
+A successful Held retry follows the same playback retention policy as a
+normal delivery. Cleanup errors never make an already sent phrase retryable.
 
 ## 4. Event contract (the only coupling allowed between stages)
 

@@ -180,7 +180,9 @@ mod probe {
             Ok(())
         }
         fn synth_text(&mut self, _text: &str) -> Result<(), InjectError> {
-            Err(InjectError("policy sink cannot synthesize text".into()))
+            Err(InjectError::Message(
+                "policy sink cannot synthesize text".into(),
+            ))
         }
     }
     pub fn main() {

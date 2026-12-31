@@ -21,6 +21,8 @@ pub mod privacy_fs;
 
 pub mod audio;
 pub mod bench;
+#[cfg(desktop)]
+mod capture_timer;
 pub mod cleanup;
 pub mod conductor;
 pub mod context;
@@ -31,8 +33,12 @@ pub mod history;
 pub mod hotkeys;
 pub mod inject;
 pub mod lexicon;
+#[cfg(desktop)]
+mod live_preview;
 pub mod models;
 pub mod pipeline;
+#[cfg(desktop)]
+mod practice;
 pub mod prediction;
 pub mod profiles;
 pub mod settings;
@@ -96,21 +102,29 @@ pub struct HeldUtteranceDto {
     pub expires_at_ms: Option<u64>,
     pub transient_only: bool,
     pub target_app: Option<String>,
+    #[serde(skip)]
+    target_identity: Option<events::AppRef>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransientRecoveryAction {
-    CopyClipboard,
-    KeepHeldInMemory,
-    DeliverAndConsume,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryAction {
+    Copy,
+    Keep,
+    Insert,
 }
 
 /// Thread-safe live capsule state + transient in-memory Secure-Field refusal buffer
 /// + lock-free control-socket status mirror.
 #[derive(Debug)]
 pub struct CapsuleStateStore {
+    #[cfg(desktop)]
+    preview: live_preview::Preview,
     snapshot: Mutex<CapsuleStateSnapshot>,
     transient_refused: Mutex<Vec<HeldUtteranceDto>>,
+    recovery: Mutex<()>,
+    // Never serialize window identifiers. Old or evicted Held items remain copyable.
+    retry_windows: Mutex<std::collections::VecDeque<(String, inject::WindowBinding)>>,
     /// Lock-free status byte for `kaydence-ctl record status` (`0=idle`, `1=recording`, `2=finalizing`).
     control_status: AtomicU8,
 }
@@ -118,14 +132,44 @@ pub struct CapsuleStateStore {
 impl Default for CapsuleStateStore {
     fn default() -> Self {
         Self {
+            #[cfg(desktop)]
+            preview: live_preview::Preview::default(),
             snapshot: Mutex::new(CapsuleStateSnapshot::default()),
             transient_refused: Mutex::new(Vec::new()),
+            recovery: Mutex::new(()),
+            retry_windows: Mutex::default(),
             control_status: AtomicU8::new(0),
         }
     }
 }
 
 impl CapsuleStateStore {
+    #[cfg(desktop)]
+    fn remember_window(&self, id: &str, window: &inject::WindowBinding) {
+        let mut entries = self.retry_windows.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(key, _)| key != id);
+        if window.available() {
+            entries.push_front((id.to_owned(), window.clone()));
+            entries.truncate(32);
+        }
+    }
+
+    fn forget_window(&self, id: &str) {
+        self.retry_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(key, _)| key != id);
+    }
+
+    fn retry_window(&self, id: &str) -> Option<inject::WindowBinding> {
+        self.retry_windows
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, window)| window.clone())
+    }
+
     pub fn snapshot(&self, now_ms: u64) -> CapsuleStateSnapshot {
         self.prune_expired(now_ms);
         let mut guard = self
@@ -174,13 +218,16 @@ impl CapsuleStateStore {
         }
     }
 
-    pub fn record_transient_refusal(&self, entry: HeldUtteranceDto) -> CapsuleStateSnapshot {
+    pub fn record_transient_refusal(
+        self: &Arc<Self>,
+        entry: HeldUtteranceDto,
+    ) -> CapsuleStateSnapshot {
         let now_ms = entry.created_at_ms;
         self.prune_expired(now_ms);
         let snap = CapsuleStateSnapshot {
             state: "refused".to_string(),
-            text: Some(entry.text.clone()),
-            raw_text: Some(entry.raw_text.clone()),
+            text: None,
+            raw_text: None,
             reason: Some(entry.reason.clone()),
             rms: None,
             latency_ms: None,
@@ -192,9 +239,39 @@ impl CapsuleStateStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         items.retain(|existing| existing.id != entry.id);
+        // Only a deliberate Keep may expose text to the WebView. Expire the
+        // Rust copy even if nobody opens the window or queries the store.
+        let id = entry.id.clone();
         items.insert(0, entry);
         drop(items);
-        self.set_snapshot(snap)
+        let store = Arc::downgrade(self);
+        let result = self.set_snapshot(snap);
+        let timer = std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(SECURE_REFUSAL_TTL_MS));
+            if let Some(store) = store.upgrade() {
+                store.expire_refusal(&id);
+            }
+        });
+        if timer.is_err() {
+            if let Some(id) = result.utterance_id.as_deref() {
+                self.expire_refusal(id);
+            }
+            return self.snapshot(now_ms);
+        }
+        result
+    }
+
+    fn expire_refusal(&self, id: &str) {
+        let mut items = self
+            .transient_refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = items.len();
+        items.retain(|item| item.id != id || item.status != "refused");
+        if items.len() != before {
+            self.forget_window(id);
+            self.clear_if_matching_utterance(id);
+        }
     }
 
     pub fn list_transient(&self, now_ms: u64) -> Vec<HeldUtteranceDto> {
@@ -202,15 +279,24 @@ impl CapsuleStateStore {
         self.transient_refused
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .iter()
+            .filter(|item| item.status == "held")
+            .cloned()
+            .map(|mut entry| {
+                if self.retry_window(&entry.id).is_none() {
+                    entry.target_app = None;
+                }
+                entry
+            })
+            .collect()
     }
 
     pub fn resolve_transient_recovery(
         &self,
         id: &str,
-        copy_to_clipboard: bool,
+        action: RecoveryAction,
         now_ms: u64,
-    ) -> Option<(HeldUtteranceDto, TransientRecoveryAction)> {
+    ) -> Option<HeldUtteranceDto> {
         self.prune_expired(now_ms);
         let mut items = self
             .transient_refused
@@ -219,17 +305,12 @@ impl CapsuleStateStore {
         let pos = items.iter().position(|item| item.id == id)?;
         let is_refused = items[pos].status == "refused";
 
-        if copy_to_clipboard {
-            if is_refused {
-                let entry = items.remove(pos);
-                drop(items);
-                self.clear_if_matching_utterance(id);
-                Some((entry, TransientRecoveryAction::CopyClipboard))
-            } else {
-                let entry = items[pos].clone();
-                Some((entry, TransientRecoveryAction::CopyClipboard))
-            }
-        } else if is_refused {
+        if !is_refused {
+            // A delayed duplicate Keep remains a Keep, even after the first
+            // request made the card visible. Only explicit Insert may type.
+            return Some(items[pos].clone());
+        }
+        if action == RecoveryAction::Keep {
             // `[Keep held]` in memory for this session (clears the 15s countdown
             // while remaining transient-only — still never written to SQLite).
             items[pos].expires_at_ms = None;
@@ -242,15 +323,25 @@ impl CapsuleStateStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if snap.utterance_id.as_deref() == Some(id) {
                 snap.state = "held".to_string();
+                snap.text = Some(entry.text.clone());
                 snap.expires_at_ms = None;
             }
-            Some((entry, TransientRecoveryAction::KeepHeldInMemory))
+            Some(entry)
         } else {
-            // Already held in memory -> consume and deliver (`Recover & Paste`).
-            let entry = items.remove(pos);
-            drop(items);
-            self.clear_if_matching_utterance(id);
-            Some((entry, TransientRecoveryAction::DeliverAndConsume))
+            None
+        }
+    }
+
+    fn mark_delivery_unconfirmed(&self, id: &str) {
+        let mut items = self
+            .transient_refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+            self.forget_window(id);
+            item.target_identity = None;
+            item.target_app = None;
+            item.reason = "delivery_unconfirmed".into();
         }
     }
 
@@ -265,6 +356,7 @@ impl CapsuleStateStore {
         let removed = items.len() < before;
         drop(items);
         if removed {
+            self.forget_window(id);
             self.clear_if_matching_utterance(id);
         }
         removed
@@ -285,7 +377,13 @@ impl CapsuleStateStore {
             .transient_refused
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        items.retain(|item| item.expires_at_ms.map_or(true, |exp| exp > now_ms));
+        items.retain(|item| {
+            let keep = item.expires_at_ms.map_or(true, |exp| exp > now_ms);
+            if !keep {
+                self.forget_window(&item.id);
+            }
+            keep
+        });
     }
 }
 
@@ -439,6 +537,68 @@ fn set_cleanup_dial(
         let _ = app;
         let _ = runtime;
         Ok(state.apply_cleanup_dial(dial))
+    }
+}
+
+#[cfg(desktop)]
+fn cleanup_profiles(rules: &[settings::AppCleanupRule]) -> profiles::ProfileStore {
+    profiles::ProfileStore::with_profiles(
+        rules
+            .iter()
+            .map(|rule| {
+                profiles::AppProfile::user_edited(
+                    "app-cleanup",
+                    rule.app.name.clone(),
+                    vec![rule.app.id.clone()],
+                    rule.dial,
+                )
+            })
+            .collect(),
+    )
+}
+
+#[tauri::command]
+fn list_app_cleanup_rules(app: tauri::AppHandle) -> Result<Vec<settings::AppCleanupRule>, String> {
+    use tauri::Manager;
+    let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    settings::SettingsStore::new(root)
+        .load()
+        .map(|file| file.app_cleanup_rules)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_app_cleanup_rule(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, HotkeyRuntimeHandle>,
+    target: events::AppRef,
+    dial: Option<CleanupDial>,
+) -> Result<Vec<settings::AppCleanupRule>, String> {
+    #[cfg(desktop)]
+    {
+        let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let rules = settings::SettingsStore::new(root)
+            .set_app_cleanup_rule(target, dial)
+            .map_err(|e| e.to_string())?;
+        let live = runtime
+            .inner
+            .lock()
+            .map_err(|_| "Runtime unavailable")?
+            .clone();
+        if let Some(live) = live {
+            // An ongoing capture owns its cloned target until release.
+            let mut guard = live.lock().map_err(|_| "Runtime unavailable")?;
+            guard.target_resolver = Box::new(profiles::SessionTargetResolver::new(
+                profiles::PlatformFrontmostAppDetector::default(),
+                cleanup_profiles(&rules),
+            ));
+        }
+        Ok(rules)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, runtime, target, dial);
+        Err("App cleanup requires desktop dictation".into())
     }
 }
 
@@ -755,10 +915,13 @@ fn recent_history(
             .map_err(|err| format!("App data directory unavailable: {err}"))?;
         let mut store =
             history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        store
-            .sweep_retention(retention_days, &app_data_dir)
-            .map_err(|err| err.to_string())?;
-        recover_history_audio(&mut store, &app_data_dir).map_err(|err| err.to_string())?;
+        // Defer destructive housekeeping while a writer owns a capture.
+        if let Ok(result) = app
+            .state::<HotkeyRuntimeHandle>()
+            .while_capture_idle(|| Ok(store.sweep_retention(retention_days, &app_data_dir)))
+        {
+            result.map_err(|err| err.to_string())?;
+        }
         store
             .list_recent(limit.unwrap_or(5).clamp(1, 20))
             .map_err(|err| err.to_string())
@@ -774,25 +937,170 @@ fn recent_history(
 }
 
 #[cfg(desktop)]
+fn audio_cleanup_marker(sessions: &Path, id: events::SessionId) -> PathBuf {
+    // Keep exclusions outside the directory whose stale files are swept.
+    // A marker is empty. It records neither the destination nor the reason.
+    sessions.with_file_name(format!("{}.erase-audio", id.0))
+}
+
+#[cfg(desktop)]
+fn audio_exclusions(sessions: &Path, id: events::SessionId) -> [PathBuf; 2] {
+    [
+        audio_cleanup_marker(sessions, id),
+        sessions.join(format!("{}.erase-audio", id.0)),
+    ]
+}
+
+#[cfg(desktop)]
+fn exclude_from_recovery(sessions: &Path, id: events::SessionId) -> bool {
+    // The already-open recording directory may still be writable when
+    // marking the parent fails. Never follow a redirected sessions directory.
+    audio_exclusions(sessions, id)
+        .iter()
+        .enumerate()
+        .any(|(index, marker)| {
+            (index == 0 || sessions.symlink_metadata().is_ok_and(|m| m.is_dir()))
+                && (marker.symlink_metadata().is_ok_and(|m| m.is_file())
+                    || privacy_fs::write_private_file(marker, b"").is_ok())
+        })
+}
+
+/// If the filesystem has no space for either marker, move the open WAL
+/// out of the recovery namespace *at the observation*, before a crash can
+/// turn a private session into ordinary audio. The recorder owns the handle.
+#[cfg(desktop)]
+fn protect_active_recording(sessions: &Path, id: events::SessionId) -> bool {
+    if !sessions.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let wav = sessions.join(format!("{}.wav", id.0));
+    let protected = wav.with_extension("erase");
+    if !wav.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return matches!(wav.try_exists(), Ok(false))
+            && protected.symlink_metadata().is_ok_and(|m| m.is_file());
+    }
+    if exclude_from_recovery(sessions, id) {
+        return true;
+    }
+    if matches!(protected.try_exists(), Ok(false)) && std::fs::rename(&wav, protected).is_ok() {
+        return true;
+    }
+    // The last fallback is to unlink immediately and abort the capture.
+    // Never continue recording or decode after a failed protection attempt.
+    let _ = std::fs::remove_file(wav);
+    false
+}
+
+#[cfg(desktop)]
+fn clear_audio_exclusions(sessions: &Path, id: events::SessionId) {
+    let [parent, sibling] = audio_exclusions(sessions, id);
+    let _ = std::fs::remove_file(parent);
+    if sessions.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_file(sibling);
+    }
+}
+
+#[cfg(desktop)]
+fn erase_recording(path: &Path) -> bool {
+    audio::wal::zeroize_and_remove_wal(path).is_ok() && !path.try_exists().unwrap_or(true)
+}
+
+#[cfg(desktop)]
+fn retire_recording(
+    sessions: &Path,
+    id: events::SessionId,
+    erase: impl FnOnce(&Path) -> bool,
+) -> bool {
+    let excluded = exclude_from_recovery(sessions, id);
+    if !sessions.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let wav = sessions.join(format!("{}.wav", id.0));
+    let quarantined = wav.with_extension("erase");
+    let erased = erase(&wav);
+    if erased && erase_recording(&quarantined) {
+        clear_audio_exclusions(sessions, id);
+        return true;
+    }
+    if !excluded {
+        // A read-only app-data root can still have a writable sessions folder.
+        // Keep a failed deletion out of the WAV import path in that case.
+        let _ = std::fs::rename(&wav, wav.with_extension("erase"));
+    }
+    false
+}
+
+#[cfg(desktop)]
 fn recover_history_audio(
     store: &mut history::HistoryStore,
     app_data_dir: &Path,
 ) -> Result<usize, HistoryRecoveryError> {
+    recover_history_audio_with(store, app_data_dir, erase_recording)
+}
+
+#[cfg(desktop)]
+fn recover_history_audio_with(
+    store: &mut history::HistoryStore,
+    app_data_dir: &Path,
+    erase: impl Fn(&Path) -> bool,
+) -> Result<usize, HistoryRecoveryError> {
     let sessions_dir = app_data_dir.join("sessions");
-    if !sessions_dir.exists() {
+    if !sessions_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Ok(0);
     }
 
-    let mut surfaced = 0;
-    for entry in std::fs::read_dir(&sessions_dir)? {
-        let path = entry?.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("wav") {
+    // Retry interrupted secure-field and ephemeral cleanup before scanning
+    // for orphan audio. Unremovable files remain excluded on every launch.
+    for entry in std::fs::read_dir(app_data_dir)?.chain(std::fs::read_dir(&sessions_dir)?) {
+        let marker = entry?.path();
+        if marker.extension().and_then(|e| e.to_str()) != Some("erase-audio") {
+            continue;
+        }
+        let Some(id) = session_id_from_wal_path(&marker) else {
             continue;
         };
+        if !audio_exclusions(&sessions_dir, id).contains(&marker) {
+            continue;
+        }
+        let erased = erase(&sessions_dir.join(format!("{}.wav", id.0)));
+        // A preview can discover secure focus after Started. A crash before
+        // release must not leave that empty capture in the history list.
+        if store.get_session(id)?.is_some_and(|row| {
+            row.started_ms.is_some() && row.event_count == 1 && row.injected_method.is_none()
+        }) {
+            store.delete_session(id)?;
+        } else if erased {
+            store.clear_session_audio_path(id)?;
+        }
+        if erased {
+            let _ = std::fs::remove_file(marker);
+        }
+    }
+    let mut surfaced = 0;
+    for entry in std::fs::read_dir(&sessions_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
         let Some(session_id) = session_id_from_wal_path(&path) else {
             continue;
         };
-        if store.session_has_audio(session_id)? {
+        if path.extension().and_then(|e| e.to_str()) == Some("erase") {
+            if store.get_session(session_id)?.is_some_and(|row| {
+                row.started_ms.is_some() && row.event_count == 1 && row.injected_method.is_none()
+            }) {
+                store.delete_session(session_id)?;
+            }
+            erase(&path);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("wav")
+            || audio_exclusions(&sessions_dir, session_id)
+                .iter()
+                .any(|p| p.try_exists().unwrap_or(true))
+            || store.session_has_audio(session_id)?
+        {
             continue;
         }
         let Ok(recovered) = audio::wal::recover(&path) else {
@@ -833,16 +1141,20 @@ fn delete_history_session(
     {
         use tauri::Manager;
 
-        let app_data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        store
-            .delete_session_and_audio(&session_id, &app_data_dir)
-            .map_err(|err| err.to_string())?;
-        store.list_recent(4).map_err(|err| err.to_string())
+        app.state::<HotkeyRuntimeHandle>().while_capture_idle(|| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|err| format!("App data directory unavailable: {err}"))?;
+            let mut store =
+                history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
+            store
+                .delete_session_and_audio(&session_id, &app_data_dir)
+                .map_err(|err| err.to_string())?;
+            app.state::<Arc<CapsuleStateStore>>()
+                .forget_window(&session_id);
+            store.list_recent(4).map_err(|err| err.to_string())
+        })
     }
 
     #[cfg(not(desktop))]
@@ -867,9 +1179,7 @@ fn export_history_session(
             .path()
             .app_data_dir()
             .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        recover_history_audio(&mut store, &app_data_dir).map_err(|err| err.to_string())?;
+        let store = history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
         store
             .export_session(session_id, &app_data_dir)
             .map_err(|err| err.to_string())
@@ -901,9 +1211,7 @@ fn play_history_audio(
             .path()
             .app_data_dir()
             .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        recover_history_audio(&mut store, &app_data_dir).map_err(|err| err.to_string())?;
+        let store = history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
         store
             .audio_playback(session_id, &app_data_dir)
             .map_err(|err| err.to_string())
@@ -926,22 +1234,30 @@ fn purge_history(
     {
         use tauri::Manager;
 
-        let app_data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        capsule
-            .transient_refused
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        let idle = capsule.set_snapshot(CapsuleStateSnapshot::default());
-        emit_capsule_state(&app, &idle);
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        store
-            .purge_all(&app_data_dir)
-            .map_err(|err| err.to_string())
+        app.state::<HotkeyRuntimeHandle>().while_capture_idle(|| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|err| format!("App data directory unavailable: {err}"))?;
+            let mut store =
+                history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
+            let outcome = store
+                .purge_all(&app_data_dir)
+                .map_err(|err| err.to_string())?;
+            capsule
+                .transient_refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            capsule
+                .retry_windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            let idle = capsule.set_snapshot(CapsuleStateSnapshot::default());
+            emit_capsule_state(&app, &idle);
+            Ok(outcome)
+        })
     }
 
     #[cfg(not(desktop))]
@@ -952,6 +1268,72 @@ fn purge_history(
             audio_files_removed: 0,
             export_files_removed: 0,
         })
+    }
+}
+
+/// Drafts are scoped to this open cockpit, never a persisted preference.
+#[tauri::command]
+fn set_live_preview(
+    enabled: bool,
+    state: tauri::State<'_, RuntimeSnapshot>,
+    capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
+) -> bool {
+    #[cfg(desktop)]
+    {
+        let status = state.snapshot().settings.first_run.asr_runtime;
+        capsule
+            .preview
+            .set_enabled(enabled && live_preview::supported(&status))
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (enabled, state, capsule);
+        false
+    }
+}
+
+/// Use the existing cockpit so pinning never creates another transcript reader.
+#[tauri::command]
+fn pin_listening_view(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+    restore: Option<[u32; 2]>,
+    review: Option<bool>,
+) -> Result<[u32; 2], String> {
+    #[cfg(desktop)]
+    {
+        let size = window.inner_size().map_err(|e| e.to_string())?;
+        let scale = window.scale_factor().map_err(|e| e.to_string())?;
+        let prior = size.to_logical::<u32>(scale);
+        // Reviewing a held draft only changes height. Keep the original restore
+        // size and never change focus or the pin state on a review transition.
+        if let Some(open) = review {
+            window
+                .set_size(tauri::LogicalSize::new(
+                    560_u32,
+                    if open { 420 } else { 160 },
+                ))
+                .map_err(|e| e.to_string())?;
+            return Ok([prior.width, prior.height]);
+        }
+        let [width, height] = if enabled {
+            [560, 160]
+        } else {
+            restore.unwrap_or([900, 600])
+        };
+        window
+            .set_always_on_top(enabled)
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = window.set_size(tauri::LogicalSize::new(width, height)) {
+            let _ = window.set_always_on_top(!enabled);
+            return Err(err.to_string());
+        }
+        Ok([prior.width, prior.height])
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, enabled, restore, review);
+        Err("Requires a desktop window".into())
     }
 }
 
@@ -1001,6 +1383,7 @@ fn list_held_utterances(
                 None => "held",
             }
             .to_string();
+            let has_window = capsule.retry_window(&session.id).is_some();
             out.push(HeldUtteranceDto {
                 id: session.id,
                 text,
@@ -1010,7 +1393,11 @@ fn list_held_utterances(
                 created_at_ms: session.started_ms.unwrap_or_else(any_unix_ms),
                 expires_at_ms: None,
                 transient_only: false,
-                target_app: session.target_app.map(|a| a.name),
+                target_app: session
+                    .target_app
+                    .filter(|a| has_window && a.id != profiles::UNKNOWN_APP_ID)
+                    .map(|a| a.name),
+                target_identity: None,
             });
         }
     }
@@ -1023,53 +1410,211 @@ fn list_held_utterances(
     Ok(out)
 }
 
+#[cfg(desktop)]
+fn cleanup_after_delivery(store: &mut history::HistoryStore, id: events::SessionId) -> bool {
+    if store.remove_delivered_audio(id).is_ok() {
+        return true;
+    }
+    if let Some(root) = store.path().and_then(Path::parent) {
+        let _ = exclude_from_recovery(&root.join("sessions"), id);
+    }
+    false
+}
+
+/// Persist delivery first. A cleanup failure must never invite the user to
+/// insert the same words again or silently discard the audio reference.
+#[cfg(desktop)]
+fn record_injection_outcome(
+    store: &mut history::HistoryStore,
+    event: &events::SessionEvent,
+    ephemeral: bool,
+) -> Result<Option<String>, history::HistoryError> {
+    store.record_event(event)?;
+    if let events::SessionEvent::Injected { id, .. } = event {
+        if ephemeral && !cleanup_after_delivery(store, *id) {
+            eprintln!("Delivered session {id:?} has pending recording cleanup");
+            return Ok(Some("Sent. Recording cleanup pending.".into()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(desktop)]
+fn retry_target_matches(bound: Option<&events::AppRef>, current: Option<&events::AppRef>) -> bool {
+    matches!((bound, current), (Some(a), Some(b))
+        if !a.id.trim().is_empty() && a.id != profiles::UNKNOWN_APP_ID && a.id == b.id)
+}
+
+#[cfg(desktop)]
+fn original_app_is_active(target: Option<&events::AppRef>) -> bool {
+    use profiles::FrontmostAppDetector;
+    let current = profiles::PlatformFrontmostAppDetector::default().frontmost_app();
+    retry_target_matches(target, current.as_ref())
+}
+
+#[cfg(desktop)]
+fn retry_held_insert(
+    store: &mut history::HistoryStore,
+    session_id: events::SessionId,
+    text: &str,
+    injector: &mut dyn inject::TextInjector,
+    ephemeral: bool,
+    target_ready: impl FnOnce() -> bool,
+) -> Result<Option<String>, String> {
+    let original = store
+        .claim_held_retry(session_id)
+        .map_err(|_| "Could not save the delivery attempt. Check History.")?
+        .ok_or("This dictation is no longer waiting to be inserted.")?;
+    // The storage claim can block. Check the destination after it, as close
+    // as possible to the platform's own secure-field and insertion checks.
+    if !target_ready() {
+        let _ = store.restore_held_retry(session_id, original);
+        return Err("Return to the original window or use Copy instead.".into());
+    }
+    let attempt = inject::delivery_attempt(
+        injector,
+        session_id,
+        text,
+        inject::UnknownFieldPolicy::Strict,
+        false,
+    );
+    let outcome = attempt.event;
+    match outcome {
+        events::SessionEvent::Injected { method, .. } => {
+            if let Ok(reason) = record_injection_outcome(store, &outcome, ephemeral) {
+                return Ok(reason);
+            }
+            let _ = store.confirm_held_retry(session_id, method);
+            if ephemeral && !cleanup_after_delivery(store, session_id) {
+                return Ok(Some(
+                    "Sent. History update and recording cleanup pending.".into(),
+                ));
+            }
+            Ok(Some(
+                "Sent. History could not save the full delivery record.".into(),
+            ))
+        }
+        events::SessionEvent::Held { .. }
+            if !attempt.uncertain
+                && store
+                    .restore_held_retry(session_id, original)
+                    .unwrap_or(false) =>
+        {
+            Err("Insert unavailable. Text is still held.".into())
+        }
+        _ => Err("Check the destination before reusing this text from History.".into()),
+    }
+}
+
+#[cfg(desktop)]
+fn retry_transient(
+    capsule: &CapsuleStateStore,
+    entry: &HeldUtteranceDto,
+    injector: &mut dyn inject::TextInjector,
+) -> Result<(), String> {
+    let window = capsule
+        .retry_window(&entry.id)
+        .filter(|pin| pin.matches_current())
+        .ok_or("Return to the original window or use Copy instead.")?;
+    injector.bind_destination(entry.target_identity.as_ref(), &window);
+    let attempt = inject::delivery_attempt(
+        injector,
+        events::SessionId::new(ulid::Ulid::new()),
+        &entry.text,
+        inject::UnknownFieldPolicy::Strict,
+        false,
+    );
+    if attempt.uncertain {
+        capsule.mark_delivery_unconfirmed(&entry.id);
+        return Err("Some text may have arrived. Check the destination before copying.".into());
+    }
+    if !matches!(attempt.event, events::SessionEvent::Injected { .. }) {
+        return Err("Insert unavailable. Text is still held.".into());
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn retry_fresh(requested_at_ms: Option<u64>, now_ms: u64) -> bool {
+    requested_at_ms
+        .and_then(|at| now_ms.checked_sub(at))
+        .is_some_and(|age| age <= 1500)
+}
+
 #[tauri::command]
-fn recover_held_utterance(
+async fn recover_held_utterance(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
+    state: tauri::State<'_, RuntimeSnapshot>,
     id: String,
-    copy_to_clipboard: Option<bool>,
+    action: RecoveryAction,
+    requested_at_ms: Option<u64>,
 ) -> Result<String, String> {
     let trimmed = id.trim();
     if trimmed.is_empty() {
         return Err("Utterance id cannot be empty".to_string());
     }
-    let should_copy = copy_to_clipboard.unwrap_or(true);
+    let _claim = capsule
+        .recovery
+        .try_lock()
+        .map_err(|_| "Recovery in progress.")?;
+    let recover =
+        || recover_while_claimed(&app, &capsule, &state, trimmed, action, requested_at_ms);
+    #[cfg(desktop)]
+    if action == RecoveryAction::Insert {
+        use tauri::Manager;
+        if window.is_focused().unwrap_or(true) || !retry_fresh(requested_at_ms, any_unix_ms()) {
+            return Err("Focus the receiving app before inserting text.".into());
+        }
+        // Do not queue behind a decode. Keep captures excluded through the
+        // final target check, native action, record update and HUD event.
+        return app
+            .state::<HotkeyRuntimeHandle>()
+            .while_capture_idle(recover);
+    }
+    recover()
+}
+
+fn recover_while_claimed(
+    app: &tauri::AppHandle,
+    capsule: &CapsuleStateStore,
+    state: &RuntimeSnapshot,
+    trimmed: &str,
+    action: RecoveryAction,
+    requested_at_ms: Option<u64>,
+) -> Result<String, String> {
     let now_ms = any_unix_ms();
 
     // 1. Check transient in-memory Secure-Field buffer first.
-    if let Some((entry, action)) = capsule.resolve_transient_recovery(trimmed, should_copy, now_ms)
-    {
+    if let Some(entry) = capsule.resolve_transient_recovery(trimmed, action, now_ms) {
         match action {
-            TransientRecoveryAction::CopyClipboard => {
-                inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+            RecoveryAction::Copy => {
+                inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.to_string())?;
                 #[cfg(desktop)]
                 {
                     let snap = capsule.snapshot(now_ms);
-                    emit_capsule_state(&app, &snap);
+                    emit_capsule_state(app, &snap);
                 }
             }
-            TransientRecoveryAction::KeepHeldInMemory => {
+            RecoveryAction::Keep => {
                 #[cfg(desktop)]
                 {
                     let snap = capsule.snapshot(now_ms);
-                    emit_capsule_state(&app, &snap);
+                    emit_capsule_state(app, &snap);
                 }
             }
-            TransientRecoveryAction::DeliverAndConsume => {
+            RecoveryAction::Insert => {
                 #[cfg(desktop)]
                 {
-                    let mut injector = inject::platform_injector();
-                    let outcome = inject::inject_committed_text(
-                        &mut injector,
-                        events::SessionId::new(ulid::Ulid::new()),
-                        &entry.text,
-                        inject::UnknownFieldPolicy::Lenient,
-                        false,
-                    );
-                    if !matches!(outcome, events::SessionEvent::Injected { .. }) {
-                        inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                    if !original_app_is_active(entry.target_identity.as_ref())
+                        || !retry_fresh(requested_at_ms, any_unix_ms())
+                    {
+                        return Err("Return to the original window or use Copy instead.".into());
                     }
+                    retry_transient(capsule, &entry, &mut inject::platform_injector())?;
+                    state.mark_retry_delivered();
+                    capsule.discard_transient(trimmed, now_ms);
                     let snap = capsule.set_snapshot(CapsuleStateSnapshot {
                         state: "delivered".to_string(),
                         text: Some(entry.text.clone()),
@@ -1080,11 +1625,12 @@ fn recover_held_utterance(
                         expires_at_ms: None,
                         utterance_id: Some(trimmed.to_string()),
                     });
-                    emit_capsule_state(&app, &snap);
+                    emit_capsule_state(app, &snap);
                 }
                 #[cfg(not(desktop))]
                 {
-                    inject::copy_text_to_clipboard(&entry.text, true).map_err(|err| err.0)?;
+                    inject::copy_text_to_clipboard(&entry.text, true)
+                        .map_err(|err| err.to_string())?;
                 }
             }
         }
@@ -1092,6 +1638,9 @@ fn recover_held_utterance(
     }
 
     // 2. Otherwise recover a persisted non-secure Held utterance from SQLite.
+    if action == RecoveryAction::Keep {
+        return Err("This protected recording has expired.".into());
+    }
     #[cfg(desktop)]
     {
         use tauri::Manager;
@@ -1106,6 +1655,7 @@ fn recover_held_utterance(
         let session = store
             .get_session(session_id)
             .map_err(|err| err.to_string())?
+            .filter(actionable_hold)
             .ok_or_else(|| format!("Held utterance not found: {trimmed}"))?;
         let text = session
             .clean_text
@@ -1113,54 +1663,83 @@ fn recover_held_utterance(
             .filter(|t| !t.trim().is_empty())
             .ok_or_else(|| "Held utterance has no transcript text".to_string())?;
 
-        if should_copy {
+        if action == RecoveryAction::Copy {
             // Copy to clipboard without consuming the Held card (matches preview IPC).
-            inject::copy_text_to_clipboard(&text, false).map_err(|err| err.0)?;
+            inject::copy_text_to_clipboard(&text, false).map_err(|err| err.to_string())?;
         } else {
-            // `Recover & Paste` / `Paste here`: inject into focused target (falling
-            // back to clipboard when focus is inside Kaydence), resolve the Held
-            // session in SQLite, and emit `"delivered"`.
             let mut injector = inject::platform_injector();
-            let outcome = inject::inject_committed_text(
+            let window = capsule
+                .retry_window(trimmed)
+                .ok_or("Original window unavailable. Use Copy instead.")?;
+            inject::TextInjector::bind_destination(
                 &mut injector,
+                session.target_app.as_ref(),
+                &window,
+            );
+            let reason = retry_held_insert(
+                &mut store,
                 session_id,
                 &text,
-                inject::UnknownFieldPolicy::Lenient,
-                false,
-            );
-            let method = match outcome {
-                events::SessionEvent::Injected { method, .. } => method,
-                _ => {
-                    inject::copy_text_to_clipboard(&text, false).map_err(|err| err.0)?;
-                    events::InjectMethod::ClipboardRestore
-                }
-            };
-            store
-                .record_event(&events::SessionEvent::Injected {
-                    id: session_id,
-                    method,
-                })
-                .map_err(|err| err.to_string())?;
+                &mut injector,
+                state.snapshot().settings.privacy.ephemeral_wal_enabled,
+                || {
+                    original_app_is_active(session.target_app.as_ref())
+                        && window.matches_current()
+                        && retry_fresh(requested_at_ms, any_unix_ms())
+                },
+            )?;
+            capsule.forget_window(trimmed);
+            state.mark_retry_delivered();
             let snap = capsule.set_snapshot(CapsuleStateSnapshot {
                 state: "delivered".to_string(),
                 text: Some(text.clone()),
                 raw_text: None,
-                reason: None,
+                reason,
                 rms: None,
                 latency_ms: None,
                 expires_at_ms: None,
                 utterance_id: Some(trimmed.to_string()),
             });
-            emit_capsule_state(&app, &snap);
+            emit_capsule_state(app, &snap);
         }
         Ok(text)
     }
 
     #[cfg(not(desktop))]
     {
-        let _ = app;
+        let _ = (app, state);
         Err(format!("Held utterance not found: {trimmed}"))
     }
+}
+
+#[cfg(desktop)]
+fn actionable_hold(session: &history::HistorySession) -> bool {
+    matches!(
+        session.held_reason,
+        Some(events::HoldReason::NoTarget | events::HoldReason::FocusChanged)
+    ) && session.injected_method.is_none()
+        && session.failure.is_none()
+}
+
+#[cfg(desktop)]
+fn discard_persisted_hold(
+    store: &mut history::HistoryStore,
+    root: &Path,
+    id: &str,
+) -> Result<(), String> {
+    let session = parse_history_session_id(id)?;
+    if !store
+        .get_session(session)
+        .map_err(|err| err.to_string())?
+        .as_ref()
+        .is_some_and(actionable_hold)
+    {
+        return Err("This dictation is no longer held.".into());
+    }
+    store
+        .delete_session_and_audio(id, root)
+        .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1169,6 +1748,10 @@ fn discard_held_utterance(
     capsule: tauri::State<'_, Arc<CapsuleStateStore>>,
     id: String,
 ) -> Result<(), String> {
+    let _claim = capsule
+        .recovery
+        .try_lock()
+        .map_err(|_| "Recovery in progress.")?;
     let trimmed = id.trim();
     if trimmed.is_empty() {
         return Err("Utterance id cannot be empty".to_string());
@@ -1191,15 +1774,15 @@ fn discard_held_utterance(
             .path()
             .app_data_dir()
             .map_err(|err| format!("App data directory unavailable: {err}"))?;
-        let mut store =
-            history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
-        store
-            .delete_session_and_audio(trimmed, &app_data_dir)
-            .map_err(|err| err.to_string())?;
-        capsule.clear_if_matching_utterance(trimmed);
-        let snap = capsule.snapshot(now_ms);
-        emit_capsule_state(&app, &snap);
-        Ok(())
+        app.state::<HotkeyRuntimeHandle>().while_capture_idle(|| {
+            let mut store =
+                history::HistoryStore::open(&app_data_dir).map_err(|err| err.to_string())?;
+            discard_persisted_hold(&mut store, &app_data_dir, trimmed)?;
+            capsule.forget_window(trimmed);
+            capsule.clear_if_matching_utterance(trimmed);
+            emit_capsule_state(&app, &capsule.snapshot(now_ms));
+            Ok(())
+        })
     }
 
     #[cfg(not(desktop))]
@@ -1300,7 +1883,15 @@ fn get_system_doctor_report(
 ) -> Result<diagnostics::SystemDoctorReport, String> {
     apply_hotkey_first_run_proof_to_snapshot(&state, runtime.take_first_run_proof());
     apply_platform_permission_proofs_to_snapshot(&state, &inject::platform_permission_proofs());
-    let snapshot = state.snapshot();
+    // Hyprland lets us re-read bindings after an edit. On desktops without a
+    // query API retain proof from a real record command instead of polling it away.
+    if let compositor @ (hotkeys::control::CompositorHotkey::Bound
+    | hotkeys::control::CompositorHotkey::NotBound) =
+        hotkeys::control::compositor_hotkey_status()
+    {
+        runtime.report_registration(&state, compositor);
+    }
+    let snapshot = runtime.diagnostic_snapshot(&state);
     Ok(diagnostics::build_system_doctor_report(
         &snapshot,
         inject::is_platform_secure_input_active(),
@@ -1312,15 +1903,10 @@ fn export_redacted_diagnostics(
     state: tauri::State<'_, RuntimeSnapshot>,
     runtime: tauri::State<'_, HotkeyRuntimeHandle>,
 ) -> Result<diagnostics::RedactedDiagnosticsBundle, String> {
-    use cpal::traits::HostTrait as _;
-
     apply_hotkey_first_run_proof_to_snapshot(&state, runtime.take_first_run_proof());
     apply_platform_permission_proofs_to_snapshot(&state, &inject::platform_permission_proofs());
-    let snapshot = state.snapshot();
-    let audio_device_count = cpal::default_host()
-        .input_devices()
-        .map(|devices| devices.count())
-        .unwrap_or(0);
+    let snapshot = runtime.diagnostic_snapshot(&state);
+    let audio_device_count = audio::inputs::diagnostic_count();
     Ok(diagnostics::build_redacted_diagnostics_bundle(
         &snapshot,
         audio_device_count,
@@ -1458,13 +2044,7 @@ fn set_unknown_focus_policy(
             .app_data_dir()
             .map_err(|err| format!("App data directory unavailable: {err}"))?;
         state.set_settings_store(&app_data_dir);
-        if let Some(store) = state.settings_store() {
-            let mut persisted = store.load().map_err(|err| err.to_string())?;
-            persisted.unknown_focus_policy = Some(parsed);
-            store.save(&persisted).map_err(|err| err.to_string())?;
-        }
-        runtime.apply_unknown_focus_policy(parsed);
-        Ok(state.apply_unknown_focus_policy(parsed))
+        runtime.update_focus_policy(&state, parsed)
     }
 
     #[cfg(not(desktop))]
@@ -1499,7 +2079,11 @@ fn set_history_retention_days(
             store.save(&persisted).map_err(|err| err.to_string())?;
         }
         if let Ok(mut history_store) = history::HistoryStore::open(&app_data_dir) {
-            let _ = history_store.sweep_retention(days, &app_data_dir);
+            let _ = app.state::<HotkeyRuntimeHandle>().while_capture_idle(|| {
+                history_store
+                    .sweep_retention(days, &app_data_dir)
+                    .map_err(|err| err.to_string())
+            });
         }
         Ok(state.apply_history_retention_days(days))
     }
@@ -1562,6 +2146,8 @@ struct HotkeyRuntimeHandle {
     #[cfg(desktop)]
     primary_shortcut: Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
     #[cfg(desktop)]
+    control_ready: std::sync::atomic::AtomicBool,
+    #[cfg(desktop)]
     cleanup_override_shortcut: Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
     /// Outcome of starting the native Right-Alt / Right-Option listener
     /// (Windows Raw Input ADR-0022; macOS CGEventTap ADR-0025); `None` until install tried.
@@ -1581,6 +2167,62 @@ enum HotkeyShortcutRole {
 
 #[cfg(desktop)]
 impl HotkeyRuntimeHandle {
+    /// Prefer the key actually registered by the runtime. A temporary macOS
+    /// fallback must not overwrite the user's preferred key on disk.
+    fn diagnostic_snapshot(&self, state: &RuntimeSnapshot) -> settings::AppSnapshot {
+        let mut snapshot = state.snapshot();
+        if let Some(active) = self.active_shortcut() {
+            if let Some(option) = snapshot
+                .settings
+                .hotkey
+                .primary_binding_options
+                .iter()
+                .find(|option| shortcut_from_binding(&option.id).ok() == Some(active))
+            {
+                snapshot
+                    .settings
+                    .hotkey
+                    .primary_binding
+                    .clone_from(&option.id);
+            }
+        }
+        snapshot
+    }
+
+    fn report_registration(
+        &self,
+        state: &RuntimeSnapshot,
+        compositor: hotkeys::control::CompositorHotkey,
+    ) {
+        let ready = self
+            .control_ready
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some(issue) = hotkeys::control::registration_problem(compositor, ready) {
+            state.mark_hotkey_registration_failed(issue);
+        } else {
+            state.mark_hotkey_registered();
+        }
+    }
+
+    /// Native macOS Quit can run the Metal device's C++ destructor while
+    /// shortcut callbacks still own the runtime. Drop the loaded processor
+    /// explicitly, without waiting for the last clone of the callback.
+    #[cfg(target_os = "macos")]
+    fn release_asr_on_exit(&self) {
+        let runtime = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(runtime) = runtime {
+            let processor = {
+                let mut guard = runtime.lock().unwrap_or_else(|e| e.into_inner());
+                guard.capsule_state.preview.set_enabled(false);
+                std::mem::replace(
+                    &mut guard.processor,
+                    Box::new(pipeline::default_runtime_pipeline(None, None)),
+                )
+            };
+            drop(processor);
+        }
+    }
+
     fn set_runtime(&self, runtime: Arc<Mutex<HotkeyRuntime>>) {
         *self
             .inner
@@ -1770,6 +2412,24 @@ impl HotkeyRuntimeHandle {
         guard.evict_idle_asr_if_idle(now)
     }
 
+    /// Hold the same lock as the capture transition throughout destructive work.
+    /// Never block the webview waiting for a final decode.
+    fn while_capture_idle<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let busy = "Finish dictating before changing history.";
+        let slot = self.inner.try_lock().map_err(|_| busy)?;
+        if let Some(runtime) = slot.as_ref() {
+            let active = runtime.try_lock().map_err(|_| busy)?;
+            if !active.is_idle() {
+                return Err(busy.to_owned());
+            }
+            return operation();
+        }
+        operation()
+    }
+
     fn ensure_idle(&self) -> Result<(), HotkeyBindingUpdateError> {
         let Some(runtime) = self
             .inner
@@ -1855,7 +2515,7 @@ impl HotkeyRuntimeHandle {
             return;
         };
         if let Ok(mut guard) = runtime.lock() {
-            guard.processor.set_dictionary_pass(pass);
+            guard.update_dictionary_pass(pass);
         };
     }
 
@@ -1873,18 +2533,32 @@ impl HotkeyRuntimeHandle {
         };
     }
 
-    fn apply_unknown_focus_policy(&self, policy: settings::UnknownFocusPolicy) {
-        let Some(runtime) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        else {
-            return;
-        };
-        if let Ok(mut guard) = runtime.lock() {
-            guard.unknown_field_policy = inject::UnknownFieldPolicy::from_focus_policy(policy);
-        };
+    // Persist and apply as one idle-only transition. In particular, a settings
+    // click cannot relax the policy for a dictation that has already begun.
+    fn update_focus_policy(
+        &self,
+        state: &RuntimeSnapshot,
+        policy: settings::UnknownFocusPolicy,
+    ) -> Result<settings::AppSnapshot, String> {
+        let busy = "Finish recording before changing text delivery.";
+        let slot = self.inner.try_lock().map_err(|_| busy)?;
+        let mut active = slot
+            .as_ref()
+            .map(|rt| rt.try_lock().map_err(|_| busy))
+            .transpose()?;
+        if active.as_ref().is_some_and(|rt| !rt.is_idle()) {
+            return Err(busy.to_owned());
+        }
+        let store = state.settings_store().ok_or("Settings unavailable.")?;
+        let mut persisted = store.load().map_err(|_| "Could not read settings.")?;
+        persisted.unknown_focus_policy = Some(policy);
+        store
+            .save(&persisted)
+            .map_err(|_| "Could not save settings.")?;
+        if let Some(rt) = &mut active {
+            rt.unknown_field_policy = inject::UnknownFieldPolicy::from_focus_policy(policy);
+        }
+        Ok(state.apply_unknown_focus_policy(policy))
     }
 
     fn take_first_run_proof(&self) -> HotkeyRuntimeFirstRunProof {
@@ -2033,6 +2707,12 @@ impl RuntimeSnapshot {
     }
 
     #[cfg(desktop)]
+    fn mark_retry_delivered(&self) {
+        // This could be a card from yesterday. No microphone was opened.
+        self.update_first_run(|first_run| first_run.delivery_observed = true);
+    }
+
+    #[cfg(desktop)]
     fn mark_first_dictation_completed(
         &self,
     ) -> Result<settings::AppSnapshot, settings::SettingsStoreError> {
@@ -2054,6 +2734,7 @@ impl RuntimeSnapshot {
             store.save(&settings)?;
             self.update_first_run(|first_run| {
                 first_run.first_dictation_completed = true;
+                first_run.delivery_observed = true;
                 first_run.setup_timing = setup_timing;
                 first_run.microphone_permission_ready = true;
                 first_run.input_permission_ready = true;
@@ -2062,6 +2743,7 @@ impl RuntimeSnapshot {
         } else {
             self.update_first_run(|first_run| {
                 first_run.first_dictation_completed = true;
+                first_run.delivery_observed = true;
                 if first_run.setup_timing.completed_at_ms.is_none() {
                     first_run.setup_timing = settings::FirstRunSetupTiming::from_parts(
                         first_run.setup_timing.started_at_ms,
@@ -2094,9 +2776,8 @@ impl RuntimeSnapshot {
         let settings = store.load()?;
         let setup_timing = settings::FirstRunSetupTiming::from_user_settings(&settings);
         let first_dictation_completed = settings.first_dictation_completed;
-        if let Some(model_id) = settings.selected_asr_model_id {
-            let _ = self.apply_asr_selection(&model_id);
-        }
+        // refresh_models already resolved this selection against the current
+        // registry. Replaying the raw id here could revive a retired model.
         if let Some(mode) = settings.hotkey_mode {
             self.apply_hotkey_mode(mode);
         }
@@ -2122,10 +2803,9 @@ impl RuntimeSnapshot {
         self.update_first_run(|first_run| {
             first_run.setup_timing = setup_timing;
             if first_dictation_completed {
+                // Completion is historical. Permission and delivery evidence
+                // must come from this launch, even after a model refresh.
                 first_run.first_dictation_completed = true;
-                first_run.microphone_permission_ready = true;
-                first_run.input_permission_ready = true;
-                settings::sync_first_run_permission_requirements(first_run);
             }
         });
         Ok(())
@@ -2320,7 +3000,7 @@ impl RuntimeSnapshot {
             Self::persist_hotkey_binding(&store, &binding)?;
         }
 
-        self.mark_hotkey_registered();
+        runtime.report_registration(self, hotkeys::control::compositor_hotkey_status());
         Ok(self.apply_hotkey_binding(&binding))
     }
 
@@ -2494,6 +3174,7 @@ impl RuntimeSnapshot {
             file: model.file.clone(),
             state,
             detail,
+            download_enabled: cfg!(all(desktop, feature = "model-download")),
             available,
             destination_path,
             expected_sha256,
@@ -2550,9 +3231,7 @@ impl RuntimeSnapshot {
         if model_id.is_empty() {
             return Err(SelectModelError::EmptyModelId);
         }
-        if !self.has_asr_candidate(model_id) {
-            return Err(SelectModelError::UnknownModel(model_id.to_string()));
-        }
+        self.check_asr_candidate(model_id)?;
 
         if let Some(store) = self.settings_store() {
             let mut settings = store.load()?;
@@ -2565,15 +3244,27 @@ impl RuntimeSnapshot {
         Ok(self.snapshot())
     }
 
-    fn has_asr_candidate(&self, model_id: &str) -> bool {
-        self.inner
+    fn check_asr_candidate(&self, model_id: &str) -> Result<(), SelectModelError> {
+        let snapshot = self
+            .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let candidate = snapshot
             .settings
             .first_run
             .asr_candidates
             .iter()
-            .any(|candidate| candidate.id == model_id)
+            .find(|candidate| candidate.id == model_id)
+            .ok_or_else(|| SelectModelError::UnknownModel(model_id.to_string()))?;
+        // A repairable file can be re-imported, even in offline builds. Never
+        // let an unreviewed registry entry displace a working selected model.
+        if candidate.license_review_required
+            || (!candidate.download_available
+                && candidate.state != settings::FirstRunModelState::Ready)
+        {
+            return Err(SelectModelError::Unavailable(model_id.to_string()));
+        }
+        Ok(())
     }
 
     fn apply_asr_selection(&self, model_id: &str) -> Option<()> {
@@ -2669,6 +3360,8 @@ enum SelectModelError {
     EmptyModelId,
     #[error("unknown ASR model id: {0}")]
     UnknownModel(String),
+    #[error("ASR model {0} is unavailable. Choose a reviewed model.")]
+    Unavailable(String),
     #[error("settings store: {0}")]
     SettingsStore(#[from] settings::SettingsStoreError),
 }
@@ -2788,9 +3481,12 @@ fn first_run_model_readiness(
     let recommended_asr_model_id = recommended_asr.map(|model| model.id.clone());
     let selected_asr_model_id = selected_asr_model_id
         .and_then(|model_id| {
-            registry
-                .get(model_id)
-                .filter(|model| model.task == models::ModelTask::Asr && model.recommended)
+            registry.get(model_id).filter(|model| {
+                model.task == models::ModelTask::Asr
+                    && model.recommended
+                    && !model.license_review_required
+                    && !model.is_checksum_placeholder()
+            })
         })
         .map(|model| model.id.clone())
         .or_else(|| recommended_asr_model_id.clone());
@@ -2815,11 +3511,16 @@ fn first_run_model_readiness(
         })
         .collect::<Vec<_>>();
 
-    let model_ready = !required_models.is_empty()
+    let model_ready = selected_asr_model_id.is_some()
+        && !required_models.is_empty()
         && required_models
             .iter()
             .all(|model| model.state == settings::FirstRunModelState::Ready);
-    let model_readiness_error = model_readiness_error(&required_models);
+    let model_readiness_error = if selected_asr_model_id.is_none() && !asr_candidates.is_empty() {
+        Some("Model registry needs verified metadata, checksums, or artifact repair".to_string())
+    } else {
+        model_readiness_error(&required_models)
+    };
 
     FirstRunModelReadiness {
         model_ready,
@@ -2846,7 +3547,7 @@ fn first_run_model_status(
         Ok(models::ModelArtifactStatus::Missing { .. }) => match &download_plan {
             Ok(_) => (
                 settings::FirstRunModelState::Missing,
-                "Download required before first dictation".to_string(),
+                "Install the verified model file before first dictation.".to_string(),
             ),
             Err(err) => (
                 settings::FirstRunModelState::Blocked,
@@ -2944,7 +3645,13 @@ fn first_run_asr_recommendation<'a>(
     registry: &'a models::ModelRegistry,
     platform_tag: &str,
 ) -> Option<&'a models::ModelEntry> {
-    let candidates = registry.recommended_for(models::ModelTask::Asr);
+    // A reviewed offline-only file is a valid fallback. No fallback may
+    // bypass the same license and checksum requirements as manual selection.
+    let candidates = registry
+        .recommended_for(models::ModelTask::Asr)
+        .into_iter()
+        .filter(|model| !model.license_review_required && !model.is_checksum_placeholder())
+        .collect::<Vec<_>>();
     let reviewed_candidates = candidates
         .iter()
         .copied()
@@ -3007,13 +3714,24 @@ fn model_task_label(task: models::ModelTask) -> &'static str {
 }
 
 #[cfg(desktop)]
+const PRIVATE_STORAGE_WARNING: &str = "Recording stopped. Check local storage before dictating again. Private audio cleanup could not be guaranteed.";
+
+#[cfg(desktop)]
 struct HotkeyRuntime {
+    practice: Option<practice::Practice>,
+    input_menu: audio::inputs::Menu,
+    capture_timer: Option<capture_timer::CaptureTimer>,
     coordinator: hotkeys::CaptureCoordinator,
     recorder: audio::WalCaptureRuntime,
     history: history::HistoryStore,
     target_resolver: Box<dyn profiles::ResolveSessionTarget + Send>,
     active_target: Option<profiles::SessionTarget>,
+    capture_window: inject::CaptureWindow,
+    secure_session: Option<events::SessionId>,
     processor: Box<dyn pipeline::CaptureProcessor + Send>,
+    // None means personalization was disabled. Keep the latest enabled
+    // snapshot across ASR swaps, including any edits since startup.
+    dictionary_pass: Option<dictionary::DictionaryPass>,
     injector: Box<dyn inject::TextInjector + Send>,
     unknown_field_policy: inject::UnknownFieldPolicy,
     prefer_clipboard: bool,
@@ -3029,6 +3747,10 @@ struct HotkeyRuntime {
 #[cfg(desktop)]
 #[derive(Debug, thiserror::Error)]
 enum HotkeyRuntimeError {
+    #[error("could not protect recording from recovery")]
+    PrivateStorage,
+    #[error("recording safety timer unavailable")]
+    SafetyTimer,
     #[error("audio: {0}")]
     Audio(#[from] audio::CaptureRuntimeError),
     #[error("history: {0}")]
@@ -3045,6 +3767,9 @@ struct HotkeyRuntimeFirstRunProof {
 }
 
 #[cfg(desktop)]
+type HotkeyStep = (Option<u64>, HotkeyRuntimeFirstRunProof);
+
+#[cfg(desktop)]
 impl HotkeyRuntime {
     fn new(
         app_data_dir: impl Into<PathBuf>,
@@ -3059,23 +3784,28 @@ impl HotkeyRuntime {
             &models::source_tree_registry_path(),
             &app_data_dir.join("models"),
         );
-        let mut pipeline = pipeline::default_runtime_pipeline_with_asr(asr_state);
-        if settings.privacy.personal_lexicon_enabled {
-            if let Ok(pass) = lexicon::PersonalLexiconStore::new(&app_data_dir).to_dictionary_pass()
-            {
-                let hints = pass.bias_hints();
-                pipeline = pipeline
-                    .with_dictionary_hints(hints)
-                    .with_dictionary_pass(pass);
-            }
-        }
+        let rules = settings::SettingsStore::new(&app_data_dir)
+            .load()
+            .map(|file| file.app_cleanup_rules)
+            .unwrap_or_default();
         let mut runtime = Self::with_recorder(
             recorder,
             history,
-            Box::new(profiles::platform_target_resolver()),
-            Box::new(pipeline),
+            Box::new(profiles::SessionTargetResolver::new(
+                profiles::PlatformFrontmostAppDetector::default(),
+                cleanup_profiles(&rules),
+            )),
+            Box::new(pipeline::default_runtime_pipeline_with_asr(asr_state)),
             Box::new(inject::platform_injector()),
         );
+        if settings.privacy.personal_lexicon_enabled {
+            let pass = lexicon::PersonalLexiconStore::new(&app_data_dir)
+                .to_dictionary_pass()
+                .unwrap_or_default();
+            runtime.update_dictionary_pass(pass);
+        } else {
+            runtime.dictionary_pass = None;
+        }
         runtime.coordinator =
             hotkey_coordinator_from_settings(settings.hotkey.mode, settings.capture);
         runtime.default_cleanup_dial = settings.cleanup.default_dial;
@@ -3126,10 +3856,16 @@ impl HotkeyRuntime {
                 hotkeys::CaptureConfig::default(),
             ),
             recorder,
+            practice: None,
+            input_menu: audio::inputs::Menu::default(),
+            capture_timer: None,
             history,
             target_resolver,
             active_target: None,
+            capture_window: inject::CaptureWindow::default(),
+            secure_session: None,
             processor,
+            dictionary_pass: Some(dictionary::DictionaryPass::default()),
             injector,
             unknown_field_policy: inject::UnknownFieldPolicy::default(),
             prefer_clipboard: false,
@@ -3187,6 +3923,13 @@ impl HotkeyRuntime {
         Ok(())
     }
 
+    fn update_dictionary_pass(&mut self, pass: dictionary::DictionaryPass) {
+        if let Some(current) = &mut self.dictionary_pass {
+            self.processor.set_dictionary_pass(pass.clone());
+            *current = pass;
+        }
+    }
+
     fn set_asr_adapter_state(
         &mut self,
         state: engine::LocalAsrAdapterState,
@@ -3194,8 +3937,16 @@ impl HotkeyRuntime {
         if !self.is_idle() {
             return Err(AsrRuntimeUpdateError::CaptureActive);
         }
-        let mut processor: Box<dyn pipeline::CaptureProcessor + Send> =
-            Box::new(pipeline::default_runtime_pipeline_with_asr(state));
+        self.replace_asr_processor(Box::new(pipeline::default_runtime_pipeline_with_asr(state)))
+    }
+
+    fn replace_asr_processor(
+        &mut self,
+        mut processor: Box<dyn pipeline::CaptureProcessor + Send>,
+    ) -> Result<Option<engine::EngineLane>, AsrRuntimeUpdateError> {
+        if let Some(pass) = &self.dictionary_pass {
+            processor.set_dictionary_pass(pass.clone());
+        }
         let warmup_started = Instant::now();
         let warmed_lane = processor.warm_up()?;
         if let Some(lane) = warmed_lane {
@@ -3205,6 +3956,7 @@ impl HotkeyRuntime {
                 elapsed_ms(warmup_started)
             );
         }
+        self.capsule_state.preview.set_enabled(false);
         self.processor = processor;
         Ok(warmed_lane)
     }
@@ -3214,7 +3966,7 @@ impl HotkeyRuntime {
     }
 
     fn is_idle(&self) -> bool {
-        self.coordinator.state() == hotkeys::CaptureState::Idle
+        self.practice.is_none() && self.coordinator.state() == hotkeys::CaptureState::Idle
     }
 
     fn evict_idle_asr_if_idle(&mut self, now: Instant) -> usize {
@@ -3257,12 +4009,123 @@ impl HotkeyRuntime {
         self.capture_cleanup_override.unwrap_or(target_default)
     }
 
+    fn focused_field_is_secure(&self) -> bool {
+        matches!(
+            inject::decide_secure(self.injector.focused_field(), self.unknown_field_policy),
+            inject::PolicyDecision::Refuse(events::HoldReason::SecureField)
+        )
+    }
+
+    // Called only after the preview grant has been released. A late failure
+    // must never stop a different recording that has already started.
+    fn abort_private_capture(&mut self, id: events::SessionId) -> bool {
+        if self.recorder.active_session_id() != Some(id) {
+            return false;
+        }
+        self.capsule_state.preview.stop();
+        if let Some(timer) = &self.capture_timer {
+            timer.cancel();
+        }
+        let _ = self.recorder.discard_capture(0);
+        self.retire_secure_recording(id);
+        self.coordinator.reset();
+        self.active_target = None;
+        self.capture_window = inject::CaptureWindow::default();
+        self.secure_session = None;
+        self.active_shortcut_role = None;
+        self.capture_cleanup_override = None;
+        self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+            state: "error".into(),
+            reason: Some(PRIVATE_STORAGE_WARNING.into()),
+            ..Default::default()
+        });
+        true
+    }
+
+    fn protect_at_stop(&mut self, at_ms: u64) -> Result<(), HotkeyRuntimeError> {
+        if let Some(id) = self.recorder.active_session_id() {
+            if self.secure_session != Some(id) && self.focused_field_is_secure() {
+                self.secure_session = Some(id);
+                if !protect_active_recording(self.recorder.sessions_dir(), id) {
+                    let _ = self.recorder.discard_capture(at_ms);
+                    return Err(HotkeyRuntimeError::PrivateStorage);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_secure_recording(&mut self, id: events::SessionId) {
+        if !retire_recording(self.recorder.sessions_dir(), id, erase_recording) {
+            eprintln!("Secure recording cleanup pending for {id:?}");
+        }
+        if self.history.delete_session(id).is_err() {
+            eprintln!("Empty session cleanup pending for {id:?}");
+        }
+    }
+
     fn handle_shortcut_signal(
         &mut self,
         role: HotkeyShortcutRole,
         signal: hotkeys::Signal,
     ) -> Result<Option<u64>, HotkeyRuntimeError> {
-        if !self.should_accept_shortcut_signal(role, signal) {
+        let starting = self.is_idle() && matches!(signal, hotkeys::Signal::Press { .. });
+        let active = self.recorder.active_session_id();
+        let result = self.step_shortcut(role, signal);
+        if let Err(error) = &result {
+            // finalize_capture takes the writer before a fallible drain/sync.
+            // The session identity must survive that failure.
+            let preview_refusal = self
+                .capsule_state
+                .preview
+                .stop()
+                .0
+                .filter(|id| Some(*id) == active);
+            if let Some(id) = self.secure_session.take().or(preview_refusal).or_else(|| {
+                active.filter(|_| {
+                    matches!(error, HotkeyRuntimeError::Audio(_)) && self.focused_field_is_secure()
+                })
+            }) {
+                self.retire_secure_recording(id);
+            }
+            self.coordinator.reset();
+            self.active_target = None;
+            self.capture_window = inject::CaptureWindow::default();
+            self.active_shortcut_role = None;
+            self.capture_cleanup_override = None;
+            if let Some(timer) = &self.capture_timer {
+                timer.cancel();
+            }
+            // Backend errors can include local file paths and device names.
+            let message = match error {
+                HotkeyRuntimeError::PrivateStorage => PRIVATE_STORAGE_WARNING,
+                HotkeyRuntimeError::Audio(audio::CaptureRuntimeError::SelectedInputUnavailable) => {
+                    "Selected input unavailable. Reconnect it or choose another microphone."
+                }
+                HotkeyRuntimeError::History(_) => {
+                    "Could not save recording history. Check local storage."
+                }
+                HotkeyRuntimeError::SafetyTimer => {
+                    "Recording stopped. Restart the app to try again."
+                }
+                _ if starting => "Could not start recording. Check microphone access and storage.",
+                _ => "Could not finish recording. Check History after restarting.",
+            };
+            self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                state: "error".into(),
+                reason: Some(message.into()),
+                ..Default::default()
+            });
+        }
+        result
+    }
+
+    fn step_shortcut(
+        &mut self,
+        role: HotkeyShortcutRole,
+        signal: hotkeys::Signal,
+    ) -> Result<Option<u64>, HotkeyRuntimeError> {
+        if self.practice.is_some() || !self.should_accept_shortcut_signal(role, signal) {
             return Ok(None);
         }
 
@@ -3281,32 +4144,105 @@ impl HotkeyRuntime {
             hotkeys::CaptureState::Finalizing { .. }
         );
         let at_ms = signal_at_ms(signal);
+        let was_capturing = matches!(
+            self.coordinator.state(),
+            hotkeys::CaptureState::Capturing { .. }
+        );
         let action = self.coordinator.step(signal);
+        if !matches!(
+            self.coordinator.state(),
+            hotkeys::CaptureState::Capturing { .. }
+        ) {
+            // Schedule closure before waiting for the preview grant or any
+            // focus probe. A late tick cannot extend the admitted audio.
+            match self.coordinator.state() {
+                hotkeys::CaptureState::Finalizing {
+                    started_ms,
+                    ends_ms,
+                } if was_capturing => {
+                    if let Some(cutoff) = self.recorder.input_cutoff() {
+                        if let Some(timer) = &self.capture_timer {
+                            let limit = started_ms
+                                .saturating_add(hotkeys::control::CONTROL_CAPTURE_LIMIT_MS);
+                            timer.end_tail(ends_ms.min(limit), cutoff);
+                        } else {
+                            cutoff.close();
+                        }
+                    }
+                }
+                hotkeys::CaptureState::Idle => {
+                    self.recorder.close_input();
+                    if let Some(timer) = &self.capture_timer {
+                        timer.cancel();
+                    }
+                }
+                _ => {}
+            }
+            // Revoke drafts before the tail, discard or any fallible finalization.
+            let (refusal, storage_failed) = self.capsule_state.preview.stop();
+            if let Some(id) = refusal {
+                if self.recorder.active_session_id() == Some(id) {
+                    self.secure_session = Some(id);
+                    if storage_failed {
+                        let _ = self.recorder.discard_capture(at_ms);
+                        return Err(HotkeyRuntimeError::PrivateStorage);
+                    }
+                }
+            }
+            if was_capturing {
+                // Switching back while identifying a field or decoding must
+                // not revive auto-delivery.
+                self.capture_window.observe();
+                self.protect_at_stop(at_ms)?;
+            }
+        }
 
         match action {
             hotkeys::Action::None => {}
             hotkeys::Action::StartCapture => {
-                let id = match self.recorder.start_capture(at_ms) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        self.coordinator.reset();
-                        self.active_shortcut_role = None;
-                        self.capture_cleanup_override = None;
+                // Preserve the key-down window across microphone setup, focus
+                // probes, recognition, storage and each native send.
+                self.capture_window = inject::CaptureWindow::new(self.injector.capture_window());
+                let id = self.recorder.start_capture(at_ms)?;
+                if self
+                    .capture_timer
+                    .as_ref()
+                    .is_some_and(|timer| !timer.arm(id, at_ms, self.recorder.input_cutoff()))
+                {
+                    let _ = self.recorder.discard_capture(at_ms);
+                    return Err(HotkeyRuntimeError::SafetyTimer);
+                }
+                let target = self.target_resolver.resolve_session_target();
+                // Probe after the microphone starts. A secure start is sticky
+                // even if focus becomes editable while the user is speaking.
+                let field = self.capsule_state.preview.arm(
+                    id,
+                    &target,
+                    &self.capture_window,
+                    self.recorder.sessions_dir(),
+                    self.injector.as_ref(),
+                );
+                if matches!(
+                    inject::decide_secure(field, self.unknown_field_policy),
+                    inject::PolicyDecision::Refuse(events::HoldReason::SecureField)
+                ) {
+                    self.secure_session = Some(id);
+                    if !protect_active_recording(self.recorder.sessions_dir(), id) {
+                        let _ = self.recorder.discard_capture(at_ms);
+                        return Err(HotkeyRuntimeError::PrivateStorage);
+                    }
+                } else {
+                    let started = events::SessionEvent::Started {
+                        id,
+                        target_app: target.app.clone(),
+                        at_ms,
+                    };
+                    if let Err(err) = self.history.record_event(&started) {
+                        let _ = self.recorder.discard_capture(at_ms);
                         return Err(err.into());
                     }
-                };
-                let target = self.target_resolver.resolve_session_target();
-                let started = events::SessionEvent::Started {
-                    id,
-                    target_app: target.app.clone(),
-                    at_ms,
-                };
-                if let Err(err) = self.history.record_event(&started) {
-                    let _ = self.recorder.discard_capture(at_ms);
-                    self.coordinator.reset();
-                    return Err(err.into());
                 }
-                self.active_target = Some(target.clone());
+                self.active_target = Some(target);
                 self.capsule_state.set_snapshot(CapsuleStateSnapshot {
                     state: "listening".to_string(),
                     text: None,
@@ -3317,21 +4253,25 @@ impl HotkeyRuntime {
                     expires_at_ms: None,
                     utterance_id: Some(id.0.to_string()),
                 });
-                println!(
-                    "Kaydence capture started: id={:?} target_app={} profile={} sessions_dir={}",
-                    id,
-                    target.app.name,
-                    target.profile.id,
-                    self.recorder.sessions_dir().display()
-                );
+                println!("Kaydence capture started: id={id:?}");
             }
             hotkeys::Action::FinalizeCapture => {
                 let finalize_started = Instant::now();
-                let summary = self.recorder.finalize_capture(at_ms)?;
+                let mic_fault = self.recorder.active_mic_fault();
+                self.protect_at_stop(at_ms)?;
+                let mut summary = self.recorder.finalize_capture(at_ms)?;
+                if self.secure_session == Some(summary.id)
+                    && matches!(summary.wal_path.try_exists(), Ok(false))
+                {
+                    // A markerless protected capture has its original open
+                    // handle but a different name. Never persist this path.
+                    summary.wal_path.set_extension("erase");
+                }
                 if summary.samples_written > 0 {
                     self.microphone_permission_ready_pending = true;
                 }
                 let bound_target = self.active_target.take();
+                let window = std::mem::take(&mut self.capture_window);
                 if let Some(target) = &bound_target {
                     let cleanup_dial = self.effective_cleanup_dial(target);
                     self.processor.set_cleanup_dial(cleanup_dial);
@@ -3348,7 +4288,32 @@ impl HotkeyRuntime {
                     utterance_id: Some(summary.id.0.to_string()),
                 });
 
-                let events = self.processor.process_capture(&summary)?;
+                let events = if mic_fault
+                    || self.recorder.last_mic_fault()
+                    || summary.dropped_input_samples > 0
+                {
+                    vec![
+                        summary.audio_persisted_event(),
+                        events::SessionEvent::Failed {
+                            id: summary.id,
+                            stage: events::Stage::Capture,
+                            error: "Microphone interrupted or samples lost.".into(),
+                        },
+                    ]
+                } else {
+                    self.processor
+                        .process_capture(&summary)
+                        .unwrap_or_else(|_| {
+                            vec![
+                                summary.audio_persisted_event(),
+                                events::SessionEvent::Failed {
+                                    id: summary.id,
+                                    stage: events::Stage::Recognize,
+                                    error: "Could not transcribe this recording.".into(),
+                                },
+                            ]
+                        })
+                };
                 let committed = pipeline::committed_text(&events);
                 let raw_text_combined = raw_text_from_events(&events);
                 let latency_ms = elapsed_ms(finalize_started);
@@ -3358,31 +4323,107 @@ impl HotkeyRuntime {
                 // Secure Event Input field is active, immediately zeroize & unlink
                 // the WAL file, remove the empty `Started` row from SQLite, and
                 // place the utterance in the 15-second transient in-memory buffer.
-                let focused_kind = self.injector.focused_field();
-                let secure_decision =
-                    inject::decide_secure(focused_kind, self.unknown_field_policy);
-                let is_secure_refusal = matches!(
-                    secure_decision,
-                    inject::PolicyDecision::Refuse(events::HoldReason::SecureField)
-                );
+                let is_secure_refusal = self.secure_session.take() == Some(summary.id)
+                    || self.focused_field_is_secure();
 
-                if is_secure_refusal {
-                    let _ = audio::wal::zeroize_and_remove_wal(&summary.wal_path);
-                    let _ = self.history.delete_session(summary.id);
+                // The field can change within one application between this
+                // probe and injection. Wait for both verdicts before storing
+                // transcript events, even temporarily, in SQLite.
+                let mut uncertain_delivery = false;
+                let mut unverified_focus = false;
+                let injection_event =
+                    committed
+                        .as_ref()
+                        .filter(|_| !is_secure_refusal)
+                        .map(|committed| match &bound_target {
+                            Some(bound) => {
+                                let current = self.target_resolver.resolve_session_target();
+                                match inject::verify_focus_binding(
+                                    &focus_target(bound),
+                                    &focus_target(&current),
+                                )
+                                .and_then(|()| {
+                                    window
+                                        .observe()
+                                        .then_some(())
+                                        .ok_or(events::HoldReason::FocusChanged)
+                                }) {
+                                    Ok(()) => {
+                                        self.injector
+                                            .bind_destination(Some(&bound.app), &window.original);
+                                        let attempt = inject::delivery_attempt(
+                                            self.injector.as_mut(),
+                                            committed.id,
+                                            &committed.text,
+                                            self.unknown_field_policy,
+                                            self.prefer_clipboard,
+                                        );
+                                        uncertain_delivery = attempt.uncertain;
+                                        unverified_focus = !attempt.verified;
+                                        attempt.event
+                                    }
+                                    Err(reason) => events::SessionEvent::Held {
+                                        id: committed.id,
+                                        reason,
+                                    },
+                                }
+                            }
+                            None => events::SessionEvent::Held {
+                                id: committed.id,
+                                reason: events::HoldReason::FocusChanged,
+                            },
+                        });
+                // A focus change bypasses the injector. Check the new field
+                // before choosing ordinary Held recovery for that branch.
+                let changed_to_secure = matches!(
+                    &injection_event,
+                    Some(events::SessionEvent::Held {
+                        reason: events::HoldReason::FocusChanged,
+                        ..
+                    })
+                ) && self.focused_field_is_secure();
+                if is_secure_refusal
+                    || changed_to_secure
+                    || matches!(
+                        &injection_event,
+                        Some(events::SessionEvent::Held {
+                            reason: events::HoldReason::SecureField,
+                            ..
+                        })
+                    )
+                {
+                    self.retire_secure_recording(summary.id);
                     if let Some(committed) = committed {
                         let now_ms = current_unix_ms();
                         let expires_at_ms = now_ms.saturating_add(SECURE_REFUSAL_TTL_MS);
+                        // A secure transition can interrupt typing partway
+                        // through. Explicit Keep may then offer only Copy.
+                        let retry_target = bound_target
+                            .as_ref()
+                            .filter(|_| !uncertain_delivery && window.original.available());
+                        if retry_target.is_some() {
+                            self.capsule_state
+                                .remember_window(&committed.id.0.to_string(), &window.original);
+                        }
                         self.capsule_state
                             .record_transient_refusal(HeldUtteranceDto {
                                 id: committed.id.0.to_string(),
                                 text: committed.text,
                                 raw_text: raw_text_combined,
-                                reason: "secure_field".to_string(),
+                                reason: if uncertain_delivery {
+                                    "delivery_unconfirmed"
+                                } else {
+                                    "secure_field"
+                                }
+                                .to_string(),
                                 status: "refused".to_string(),
                                 created_at_ms: now_ms,
                                 expires_at_ms: Some(expires_at_ms),
                                 transient_only: true,
-                                target_app: bound_target.as_ref().map(|t| t.app.name.clone()),
+                                target_app: retry_target
+                                    .filter(|t| t.app.id != profiles::UNKNOWN_APP_ID)
+                                    .map(|t| t.app.name.clone()),
+                                target_identity: retry_target.map(|t| t.app.clone()),
                             });
                     } else {
                         self.capsule_state.set_snapshot(CapsuleStateSnapshot {
@@ -3392,10 +4433,8 @@ impl HotkeyRuntime {
                             reason: Some("secure_field".to_string()),
                             rms: None,
                             latency_ms: Some(latency_ms),
-                            expires_at_ms: Some(
-                                current_unix_ms().saturating_add(SECURE_REFUSAL_TTL_MS),
-                            ),
-                            utterance_id: Some(summary.id.0.to_string()),
+                            expires_at_ms: None,
+                            utterance_id: None,
                         });
                     }
                     self.active_shortcut_role = None;
@@ -3403,53 +4442,88 @@ impl HotkeyRuntime {
                     return Ok(None);
                 }
 
-                self.history.record_events(&events)?;
-                let injection_event = committed.as_ref().map(|committed| match &bound_target {
-                    Some(bound) => {
-                        let current = self.target_resolver.resolve_session_target();
-                        match inject::verify_focus_binding(
-                            &focus_target(bound),
-                            &focus_target(&current),
-                        ) {
-                            Ok(()) => inject::inject_committed_text(
-                                self.injector.as_mut(),
-                                committed.id,
-                                &committed.text,
-                                self.unknown_field_policy,
-                                self.prefer_clipboard,
-                            ),
-                            Err(reason) => events::SessionEvent::Held {
-                                id: committed.id,
-                                reason,
-                            },
+                // The OS may have accepted the words before SQLite failed.
+                // Preserve Sent and D9 even when no audio_path was recorded.
+                let completed_dictation = matches!(
+                    &injection_event,
+                    Some(events::SessionEvent::Injected { .. })
+                );
+                let transcript = self.history.record_events(&events);
+                if let (Err(_), Some(event @ events::SessionEvent::Injected { .. })) =
+                    (&transcript, &injection_event)
+                {
+                    let _ = self.history.record_event(event);
+                }
+                let cleanup_reason = match transcript.and_then(|()| match &injection_event {
+                    Some(event) => record_injection_outcome(
+                        &mut self.history,
+                        event,
+                        self.ephemeral_wal_enabled,
+                    ),
+                    None => Ok(None),
+                }) {
+                    Ok(reason) => reason,
+                    Err(_) if completed_dictation => {
+                        let mut warning = "Sent. Could not save complete history.".to_owned();
+                        if self.ephemeral_wal_enabled {
+                            if retire_recording(
+                                self.recorder.sessions_dir(),
+                                summary.id,
+                                erase_recording,
+                            ) {
+                                let _ = self.history.clear_session_audio_path(summary.id);
+                            } else {
+                                warning.push_str(" Recording cleanup pending.");
+                            }
                         }
+                        Some(warning)
                     }
-                    None => events::SessionEvent::Held {
-                        id: committed.id,
-                        reason: events::HoldReason::FocusChanged,
-                    },
-                });
+                    Err(error) => return Err(error.into()),
+                };
                 if let Some(event) = injection_event {
-                    let completed_dictation =
-                        matches!(event, events::SessionEvent::Injected { .. });
-                    self.history.record_event(&event)?;
                     if completed_dictation {
                         self.first_dictation_completion_pending = true;
-                        if self.ephemeral_wal_enabled {
-                            let _ = audio::wal::zeroize_and_remove_wal(&summary.wal_path);
-                            let _ = self.history.clear_session_audio_path(summary.id);
-                        }
                         self.capsule_state.set_snapshot(CapsuleStateSnapshot {
                             state: "delivered".to_string(),
                             text: committed.as_ref().map(|c| c.text.clone()),
                             raw_text: (!raw_text_combined.is_empty()).then_some(raw_text_combined),
-                            reason: None,
+                            reason: if unverified_focus {
+                                let app = bound_target
+                                    .as_ref()
+                                    .map(|t| t.app.name.as_str())
+                                    .unwrap_or("");
+                                let label: String = app
+                                    .chars()
+                                    .filter(|c| {
+                                        c.is_alphanumeric() || matches!(*c, ' ' | '-' | '.' | '_')
+                                    })
+                                    .take(30)
+                                    .collect();
+                                let label = if label.trim().is_empty() {
+                                    "app"
+                                } else {
+                                    label.trim()
+                                };
+                                let mut warning =
+                                    format!("Sent to {label} · Field unverified. Check the text.");
+                                if let Some(reason) = cleanup_reason {
+                                    warning.push(' ');
+                                    warning.push_str(reason.trim_start_matches("Sent. "));
+                                }
+                                Some(warning)
+                            } else {
+                                cleanup_reason
+                            },
                             rms: None,
                             latency_ms: Some(latency_ms),
                             expires_at_ms: None,
                             utterance_id: Some(summary.id.0.to_string()),
                         });
                     } else if let events::SessionEvent::Held { reason, .. } = &event {
+                        if !uncertain_delivery {
+                            self.capsule_state
+                                .remember_window(&summary.id.0.to_string(), &window.original);
+                        }
                         let reason_str = match reason {
                             events::HoldReason::SecureField => "secure_field",
                             events::HoldReason::NoTarget => "no_focus",
@@ -3478,6 +4552,40 @@ impl HotkeyRuntime {
                         });
                     }
                     println!("Kaydence injection outcome: event={event:?}");
+                } else if events
+                    .iter()
+                    .any(|e| matches!(e, events::SessionEvent::Failed { .. }))
+                {
+                    self.capsule_state.set_snapshot(CapsuleStateSnapshot {
+                        state: "error".into(),
+                        reason: Some(
+                            if events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    events::SessionEvent::Failed {
+                                        stage: events::Stage::Vad,
+                                        ..
+                                    }
+                                )
+                            }) {
+                                "Speech unclear. Nothing inserted. Check History."
+                            } else if events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    events::SessionEvent::Failed {
+                                        stage: events::Stage::Capture,
+                                        ..
+                                    }
+                                )
+                            }) {
+                                "Microphone interrupted. Nothing inserted. Check History."
+                            } else {
+                                "Transcription incomplete. Nothing inserted. Check History."
+                            }
+                            .into(),
+                        ),
+                        ..Default::default()
+                    });
                 } else {
                     self.capsule_state
                         .set_snapshot(CapsuleStateSnapshot::default());
@@ -3495,7 +4603,11 @@ impl HotkeyRuntime {
             }
             hotkeys::Action::DiscardCapture => {
                 let discarded = self.recorder.discard_capture(at_ms)?;
+                if self.secure_session.take() == Some(discarded.id) {
+                    self.retire_secure_recording(discarded.id);
+                }
                 self.active_target = None;
+                self.capture_window = inject::CaptureWindow::default();
                 self.active_shortcut_role = None;
                 self.capture_cleanup_override = None;
                 self.history.delete_session(discarded.id)?;
@@ -3529,14 +4641,28 @@ impl HotkeyRuntime {
         &mut self,
         role: HotkeyShortcutRole,
         signal: hotkeys::Signal,
-    ) -> (Option<u64>, HotkeyRuntimeFirstRunProof) {
+    ) -> HotkeyStep {
         match self.handle_shortcut_signal(role, signal) {
             Ok(tail_wake_ms) => (tail_wake_ms, self.take_first_run_proof()),
-            Err(err) => {
-                eprintln!("Kaydence hotkey runtime failed: {err}");
-                (None, HotkeyRuntimeFirstRunProof::default())
-            }
+            Err(_) => (None, self.take_first_run_proof()),
         }
+    }
+
+    fn stop_at_limit(&mut self, id: events::SessionId, at_ms: u64) -> Option<HotkeyStep> {
+        // A cancelled deadline can already be waiting for the runtime lock.
+        // The ULID, not a rounded time or shortcut, identifies its owner.
+        if self.recorder.active_session_id() != Some(id)
+            || !matches!(
+                self.coordinator.state(),
+                hotkeys::CaptureState::Capturing { .. }
+            )
+        {
+            return None;
+        }
+        // Chord is the coordinator's unconditional stop in both modes. It
+        // preserves the tail even if a toggle bounce occurred just before us.
+        let role = self.active_shortcut_role?;
+        Some(self.apply_hotkey_signal(role, hotkeys::Signal::Chord { at_ms }))
     }
 
     fn should_accept_shortcut_signal(
@@ -3940,6 +5066,18 @@ fn raw_text_from_events(events: &[events::SessionEvent]) -> String {
 }
 
 #[cfg(desktop)]
+fn launch_tail<T>(task: T, spawn: impl FnOnce(T) -> std::io::Result<()>)
+where
+    T: FnOnce() + Clone,
+{
+    // The input cutoff runs independently. If the OS cannot start a tail
+    // worker, finish here so the stream and writer are reclaimed as well.
+    if spawn(task.clone()).is_err() {
+        task();
+    }
+}
+
+#[cfg(desktop)]
 fn schedule_tail_tick<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     runtime: &Arc<Mutex<HotkeyRuntime>>,
@@ -3947,40 +5085,59 @@ fn schedule_tail_tick<R: tauri::Runtime>(
     ends_ms: u64,
 ) {
     let runtime = Arc::clone(runtime);
-    std::thread::spawn(move || {
-        use tauri::Manager;
+    launch_tail(
+        move || {
+            use tauri::Manager;
 
-        let sleep_ms = ends_ms.saturating_sub(elapsed_ms(started));
-        if sleep_ms > 0 {
-            std::thread::sleep(Duration::from_millis(sleep_ms));
-        }
-        {
-            let capsule = app.state::<Arc<CapsuleStateStore>>();
-            let processing = capsule.set_snapshot(CapsuleStateSnapshot {
-                state: "processing".to_string(),
-                ..capsule.snapshot(current_unix_ms())
-            });
-            emit_capsule_state(&app, &processing);
-        }
-        let at_ms = elapsed_ms(started);
-        let proof = match runtime.lock() {
-            Ok(mut runtime) => {
-                if let Err(err) = runtime.handle_signal(hotkeys::Signal::Tick { at_ms }) {
-                    eprintln!("Kaydence hotkey tail tick failed: {err}");
+            let sleep_ms = ends_ms.saturating_sub(elapsed_ms(started));
+            if sleep_ms > 0 {
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+            // The last accepted packet must precede Processing, even if
+            // the watchdog worker or a native field probe ran late.
+            {
+                let Ok(rt) = runtime.lock() else {
+                    return;
+                };
+                if !matches!(rt.coordinator.state(), hotkeys::CaptureState::Finalizing { ends_ms: deadline, .. } if deadline == ends_ms)
+                {
+                    return;
                 }
-                runtime.take_first_run_proof()
+                rt.recorder.close_input();
             }
-            Err(_) => {
-                eprintln!("Kaydence hotkey runtime lock poisoned during tail tick");
-                HotkeyRuntimeFirstRunProof::default()
+            {
+                let capsule = app.state::<Arc<CapsuleStateStore>>();
+                let processing = capsule.set_snapshot(CapsuleStateSnapshot {
+                    state: "processing".to_string(),
+                    ..capsule.snapshot(current_unix_ms())
+                });
+                emit_capsule_state(&app, &processing);
             }
-        };
-        apply_hotkey_first_run_proof(&app, proof);
-        let snap = app
-            .state::<Arc<CapsuleStateStore>>()
-            .snapshot(current_unix_ms());
-        emit_capsule_state(&app, &snap);
-    });
+            let at_ms = elapsed_ms(started);
+            let proof = match runtime.lock() {
+                Ok(mut runtime) => {
+                    // The runtime publishes a sanitized terminal state on failure.
+                    let _ = runtime.handle_signal(hotkeys::Signal::Tick { at_ms });
+                    runtime.take_first_run_proof()
+                }
+                Err(_) => {
+                    eprintln!("Kaydence hotkey runtime lock poisoned during tail tick");
+                    HotkeyRuntimeFirstRunProof::default()
+                }
+            };
+            apply_hotkey_first_run_proof(&app, proof);
+            let snap = app
+                .state::<Arc<CapsuleStateStore>>()
+                .snapshot(current_unix_ms());
+            emit_capsule_state(&app, &snap);
+        },
+        |job| {
+            std::thread::Builder::new()
+                .name("dictation-tail".into())
+                .spawn(job)
+                .map(drop)
+        },
+    );
 }
 
 /// The one hotkey dispatch path (ADR-0022 + ADR-0023). Every edge source runs
@@ -3992,7 +5149,7 @@ fn schedule_tail_tick<R: tauri::Runtime>(
 /// 4. tail tick, whenever one is returned.
 ///
 /// The global-shortcut plugin and the Windows Right-Alt listener call this
-/// directly. The compositor control socket and its capture-limit timer keep
+/// directly. The compositor control socket and the shared capture timer keep
 /// their own lock scope (they need the capture state before and after), and run
 /// steps 1 and 3–4 through [`finish_hotkey_signal`]. A poisoned lock is logged,
 /// never a panic.
@@ -4032,6 +5189,9 @@ fn finish_hotkey_signal<R: tauri::Runtime>(
         .state::<Arc<CapsuleStateStore>>()
         .snapshot(current_unix_ms());
     emit_capsule_state(app, &snap);
+    if snap.state == "listening" {
+        live_preview::launch(app, &snap);
+    }
     if let Some(ends_ms) = tail_wake_ms {
         schedule_tail_tick(app.clone(), runtime, started, ends_ms);
     }
@@ -4156,6 +5316,26 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
     }
     let runtime = Arc::new(Mutex::new(runtime));
     let started = Instant::now();
+    // Install the safety worker before making any recording shortcut available.
+    // The same limit covers native, plugin and compositor starts.
+    let timer_runtime = Arc::downgrade(&runtime);
+    let timer_app = app.handle().clone();
+    let timer = capture_timer::CaptureTimer::start(started, move |id| {
+        let Some(runtime) = timer_runtime.upgrade() else {
+            return;
+        };
+        let outcome = runtime
+            .lock()
+            .ok()
+            .and_then(|mut rt| rt.stop_at_limit(id, elapsed_ms(started)));
+        if let Some(outcome) = outcome {
+            finish_hotkey_signal(&timer_app, &runtime, started, outcome);
+        }
+    })?;
+    runtime
+        .lock()
+        .map_err(|_| "Recorder unavailable")?
+        .capture_timer = Some(timer);
     let handler_runtime = Arc::clone(&runtime);
 
     app.handle().plugin(
@@ -4189,14 +5369,14 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
     // reaches this runtime over the local control socket (a no-op off Linux).
     // Started before the native grab so a Wayland session keeps a working path
     // even when the X11 grab is refused.
-    install_control_socket(app.handle(), &runtime, started);
+    handle.control_ready.store(
+        install_control_socket(app.handle(), &runtime, started),
+        std::sync::atomic::Ordering::Release,
+    );
     let compositor = hotkeys::control::compositor_hotkey_status();
-    let macos_tcc_fallback_notice: Option<String> = match handle
-        .register_shortcut(app.handle(), shortcut)
-    {
+    match handle.register_shortcut(app.handle(), shortcut) {
         Ok(()) => {
             handle.set_primary_shortcut(shortcut);
-            None
         }
         #[cfg(target_os = "macos")]
         Err(err) if shortcut.key == tauri_plugin_global_shortcut::Code::AltRight => {
@@ -4219,7 +5399,6 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
             if let Some(fb) = registered_fallback {
                 let msg = format!("{err} (active TCC-free fallback: {fb})");
                 eprintln!("{} {msg}", settings::APP_NAME);
-                Some(msg)
             } else {
                 return Err(err.into());
             }
@@ -4227,7 +5406,6 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
         // On Wayland a compositor binding replaces the grab entirely.
         Err(err) if compositor == hotkeys::control::CompositorHotkey::Bound => {
             eprintln!("Kaydence native hotkey grab unavailable ({err}); compositor binding active");
-            None
         }
         Err(err) => {
             return Err(
@@ -4249,21 +5427,7 @@ fn install_global_hotkey(app: &tauri::App) -> Result<(), Box<dyn std::error::Err
     } else {
         handle.set_cleanup_override_shortcut(None);
     }
-    if let Some(notice) = macos_tcc_fallback_notice {
-        app.state::<RuntimeSnapshot>()
-            .mark_hotkey_registration_failed(notice);
-    } else {
-        match hotkeys::control::wayland_hotkey_guidance(compositor) {
-            // An X11 grab on a Wayland desktop only ever sees XWayland windows, so
-            // it is not a working global hotkey: say so instead of going silently
-            // dead (hotkeys invariant 3). The first `record` command received
-            // flips this to registered.
-            Some(guidance) => app
-                .state::<RuntimeSnapshot>()
-                .mark_hotkey_registration_failed(guidance),
-            None => app.state::<RuntimeSnapshot>().mark_hotkey_registered(),
-        }
-    }
+    handle.report_registration(&app.state::<RuntimeSnapshot>(), compositor);
     Ok(())
 }
 
@@ -4273,13 +5437,16 @@ fn install_control_socket<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     runtime: &Arc<Mutex<HotkeyRuntime>>,
     started: Instant,
-) {
+) -> bool {
     let app = app.clone();
     let runtime = Arc::clone(runtime);
     match hotkeys::control::serve(move |cmd| control_command(&app, &runtime, started, cmd)) {
-        Ok(Some(path)) => println!("Kaydence control socket ready: {path}"),
-        Ok(None) => {}
-        Err(err) => eprintln!("Kaydence control socket unavailable: {err}"),
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(err) => {
+            eprintln!("{} control socket unavailable: {err}", settings::APP_NAME);
+            false
+        }
     }
 }
 
@@ -4305,8 +5472,12 @@ fn control_command<R: tauri::Runtime>(
     }
 
     let at_ms = elapsed_ms(started);
-    {
-        // Step 1. A command arrived: the compositor binding demonstrably works.
+    if matches!(
+        cmd,
+        hotkeys::ControlCommand::Start | hotkeys::ControlCommand::Toggle
+    ) {
+        // Only the start side demonstrates a recording command. Polling
+        // and stray releases cannot prove a usable compositor shortcut.
         let snapshot = app.state::<RuntimeSnapshot>();
         let first_run = snapshot.snapshot().settings.first_run;
         if !first_run.hotkey_registered {
@@ -4316,75 +5487,77 @@ fn control_command<R: tauri::Runtime>(
             snapshot.mark_input_permission_ready();
         }
     }
-    let (outcome, label) = {
-        let Ok(mut rt) = runtime.try_lock() else {
-            // ASR finalization is currently running; report `"finalizing"`
-            // immediately rather than stalling the sequential control socket.
-            return Ok(app.state::<Arc<CapsuleStateStore>>().control_status_label());
-        };
-        let before = rt.coordinator.state();
-        let outcome = hotkeys::control_signal(rt.coordinator.mode(), before, cmd, at_ms)
-            .map(|signal| rt.apply_hotkey_signal(HotkeyShortcutRole::Primary, signal));
-        let after = rt.coordinator.state();
-        let label = hotkeys::status_label(after);
-        app.state::<Arc<CapsuleStateStore>>()
-            .set_control_status_label(label);
-        let capture_started_ms = match (before, after) {
-            (hotkeys::CaptureState::Idle, hotkeys::CaptureState::Capturing { started_ms, .. }) => {
-                Some(started_ms)
-            }
-            _ => None,
-        };
-        (outcome.map(|o| (o, capture_started_ms)), label)
-    };
-    if let Some((step_outcome, capture_started_ms)) = outcome {
-        finish_hotkey_signal(app, runtime, started, step_outcome);
-        if let Some(capture_started_ms) = capture_started_ms {
-            schedule_control_capture_limit(app.clone(), runtime, started, capture_started_ms);
-        }
+    let capsule = app.state::<Arc<CapsuleStateStore>>();
+    let (outcome, label) = control_step(runtime, &capsule, cmd, at_ms)?;
+    if let Some(step) = outcome {
+        finish_hotkey_signal(app, runtime, started, step);
     }
     Ok(label)
 }
 
-/// Safety stop for a socket-started capture whose release never arrived.
-/// Fires only if that exact capture is still running.
 #[cfg(desktop)]
-fn schedule_control_capture_limit<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    runtime: &Arc<Mutex<HotkeyRuntime>>,
-    started: Instant,
-    capture_started_ms: u64,
-) {
-    let runtime = Arc::clone(runtime);
-    std::thread::spawn(move || {
-        use tauri::Manager;
+fn control_step(
+    runtime: &Mutex<HotkeyRuntime>,
+    capsule: &CapsuleStateStore,
+    cmd: hotkeys::ControlCommand,
+    at_ms: u64,
+) -> Result<(Option<HotkeyStep>, &'static str), &'static str> {
+    control_step_on_wait(runtime, capsule, cmd, at_ms, || {})
+}
 
-        std::thread::sleep(Duration::from_millis(
-            hotkeys::control::CONTROL_CAPTURE_LIMIT_MS,
-        ));
-        app.state::<RuntimeSnapshot>().mark_input_permission_ready();
-        let outcome = match runtime.lock() {
-            Ok(mut rt) => match rt.coordinator.state() {
-                state @ hotkeys::CaptureState::Capturing { started_ms, .. }
-                    if started_ms == capture_started_ms =>
-                {
-                    eprintln!("Kaydence control capture reached the 5-minute safety stop");
-                    hotkeys::control_signal(
-                        rt.coordinator.mode(),
-                        state,
-                        hotkeys::ControlCommand::Stop,
-                        elapsed_ms(started),
-                    )
-                    .map(|signal| rt.apply_hotkey_signal(HotkeyShortcutRole::Primary, signal))
-                }
-                _ => None,
-            },
-            Err(_) => None,
-        };
-        if let Some(step_outcome) = outcome {
-            finish_hotkey_signal(&app, &runtime, started, step_outcome);
+#[cfg(desktop)]
+fn control_step_on_wait(
+    runtime: &Mutex<HotkeyRuntime>,
+    capsule: &CapsuleStateStore,
+    cmd: hotkeys::ControlCommand,
+    at_ms: u64,
+    on_wait: impl FnOnce(),
+) -> Result<(Option<HotkeyStep>, &'static str), &'static str> {
+    use hotkeys::{CaptureState, ControlCommand};
+    let mut queued_stop = false;
+    let mut rt = match runtime.try_lock() {
+        Ok(rt) => rt,
+        Err(std::sync::TryLockError::Poisoned(_)) => return Err("recorder-unavailable"),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let status = capsule.control_status_label();
+            // A mic-status read or pause also holds this lock. Losing key-up
+            // there would leave the mic running. Keep ASR and status fast paths.
+            if status == "finalizing"
+                || !(cmd == ControlCommand::Stop
+                    || (cmd == ControlCommand::Toggle && status == "recording"))
+            {
+                return Ok((None, status));
+            }
+            queued_stop = true;
+            on_wait();
+            runtime.lock().map_err(|_| "recorder-unavailable")?
         }
-    });
+    };
+    let before = rt.coordinator.state();
+    if (queued_stop && before == CaptureState::Idle)
+        || matches!(before, CaptureState::Capturing { started_ms, .. } if started_ms > at_ms)
+    {
+        return Ok((None, hotkeys::status_label(before)));
+    }
+    let role = rt
+        .active_shortcut_role
+        .unwrap_or(HotkeyShortcutRole::Primary);
+    let outcome =
+        hotkeys::control_signal(rt.coordinator.mode(), before, cmd, at_ms).map(|signal| {
+            // An explicit Stop must also end a toggle inside the 30 ms
+            // press-debounce window. Preserve short-tap discard semantics.
+            let stop = if cmd == ControlCommand::Stop
+                && rt.coordinator.mode() == hotkeys::HotkeyMode::Toggle
+            {
+                hotkeys::Signal::Chord { at_ms }
+            } else {
+                signal
+            };
+            rt.apply_hotkey_signal(role, stop)
+        });
+    let label = hotkeys::status_label(rt.coordinator.state());
+    capsule.set_control_status_label(label);
+    Ok((outcome, label))
 }
 
 #[cfg(desktop)]
@@ -4444,6 +5617,9 @@ fn intercept_main_window_close(
     lifecycle: &DesktopLifecycle,
     api: &tauri::CloseRequestApi,
 ) {
+    app.state::<Arc<CapsuleStateStore>>()
+        .preview
+        .set_enabled(false);
     lifecycle.mark_window_close();
     // Not yet registered with the manager: Tauri's default close destroys the
     // window, and the pending flag still keeps the tray runtime alive.
@@ -4527,9 +5703,14 @@ fn spawn_background_retention_sweeper(app: tauri::AppHandle, app_data_dir: PathB
             .privacy
             .history_retention_days;
         if let Ok(mut store) = history::HistoryStore::open(dir) {
-            if let Err(err) = store.sweep_retention(retention_days, dir) {
-                eprintln!("{} retention sweep failed: {err}", settings::APP_NAME);
-            }
+            let _ = app_handle
+                .state::<HotkeyRuntimeHandle>()
+                .while_capture_idle(|| {
+                    if let Err(err) = store.sweep_retention(retention_days, dir) {
+                        eprintln!("{} retention sweep failed: {err}", settings::APP_NAME);
+                    }
+                    Ok(())
+                });
         }
     };
 
@@ -4565,6 +5746,11 @@ fn spawn_background_asr_idle_sweeper(app: tauri::AppHandle) {
 ///
 /// Run the Tauri shell plus the current hotkey/audio/pipeline runtime.
 pub fn run() {
+    // WHISPER_DEBUG logs token contents even with print_realtime off.
+    // Neither logging backend is enabled. Install before any native inference,
+    // leaving the separate developer bench binaries their backend diagnostics.
+    #[cfg(feature = "asr-whisper")]
+    whisper_rs::install_logging_hooks();
     if let Some(warning) = privacy_fs::sanitize_ort_dylib_env_for_release() {
         eprintln!("{} security guard: {warning}", settings::APP_NAME);
     }
@@ -4613,6 +5799,8 @@ pub fn run() {
             set_hotkey_mode,
             set_hotkey_binding,
             set_cleanup_dial,
+            list_app_cleanup_rules,
+            set_app_cleanup_rule,
             refresh_model_readiness,
             install_model_artifact,
             first_run_model_download_preflight,
@@ -4627,6 +5815,14 @@ pub fn run() {
             play_history_audio,
             purge_history,
             get_capsule_state,
+            set_live_preview,
+            practice::begin_practice,
+            practice::microphone_inputs,
+            practice::choose_microphone,
+            practice::finish_practice,
+            practice::microphone_status,
+            practice::pause_dictation,
+            pin_listening_view,
             list_held_utterances,
             recover_held_utterance,
             discard_held_utterance,
@@ -4650,15 +5846,34 @@ pub fn run() {
                 let snapshot = app.state::<RuntimeSnapshot>();
                 match app.path().app_data_dir() {
                     Ok(app_data_dir) => {
-                        let _ = privacy_fs::ensure_private_app_data_root(&app_data_dir);
+                        // Take ownership before sweeping practice audio, recovering
+                        // interrupted sessions, or registering any hotkey.
+                        let owner = match history::DesktopOwner::acquire(&app_data_dir) {
+                            Ok(owner) => owner,
+                            Err(error) => {
+                                eprintln!("{} could not own this profile. Check for a running copy or a storage error: {error}", settings::APP_NAME);
+                                std::process::exit(1);
+                            }
+                        };
+                        app.manage(owner);
+                        practice::sweep(&app_data_dir);
                         if let Err(err) = snapshot.refresh_models_from_app_data(&app_data_dir) {
-                            eprintln!("Kaydence settings load failed: {err}");
+                            snapshot.mark_model_readiness_failed("Could not read settings or check the model.".to_string());
+                            eprintln!("{} settings load failed: {err}", settings::APP_NAME);
+                        }
+                        // Only repair orphaned recordings before the first hotkey can open a WAV.
+                        // A read or export during dictation must never finalize the writer's file.
+                        if let Ok(mut store) = history::HistoryStore::open(&app_data_dir) {
+                            if let Err(err) = recover_history_audio(&mut store, &app_data_dir) {
+                                eprintln!("{} audio recovery failed: {err}", settings::APP_NAME);
+                            }
                         }
                         spawn_background_retention_sweeper(app.handle().clone(), app_data_dir);
                     }
-                    Err(err) => snapshot.mark_model_readiness_failed(format!(
-                        "App data directory unavailable: {err}"
-                    )),
+                    Err(err) => {
+                        eprintln!("{} data directory unavailable: {err}", settings::APP_NAME);
+                        std::process::exit(1);
+                    }
                 }
 
                 if let Err(err) = install_global_hotkey(app) {
@@ -4685,12 +5900,20 @@ pub fn run() {
             event: tauri::WindowEvent::CloseRequested { api, .. },
             ..
         } if label == MAIN_WINDOW_LABEL => {
+            practice::abort(&app.state::<HotkeyRuntimeHandle>());
             intercept_main_window_close(app, &lifecycle, &api);
         }
         tauri::RunEvent::ExitRequested { code, api, .. }
             if lifecycle.should_keep_running_after_exit_request(code) =>
         {
             api.prevent_exit();
+        }
+        // A close-to-tray request must keep the warm engine. Only run
+        // after the event loop commits to terminating the application.
+        tauri::RunEvent::Exit => {
+            practice::abort(&app.state::<HotkeyRuntimeHandle>());
+            #[cfg(target_os = "macos")]
+            app.state::<HotkeyRuntimeHandle>().release_asr_on_exit();
         }
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen {
@@ -4910,6 +6133,9 @@ mod tests {
     }
 
     impl inject::TextInjector for TestInjector {
+        fn capture_window(&self) -> inject::WindowBinding {
+            inject::WindowBinding::test_window()
+        }
         fn caps(&self) -> inject::InjectorCaps {
             self.caps
         }
@@ -5068,6 +6294,31 @@ mod tests {
         )
         .unwrap();
         registry_path
+    }
+
+    #[test]
+    fn doctor_shows_the_active_fallback_but_preserves_the_saved_choice() {
+        use hotkeys::control::CompositorHotkey;
+        let state = RuntimeSnapshot::default();
+        let runtime = HotkeyRuntimeHandle::default();
+        runtime.set_primary_shortcut(shortcut_from_binding("F13").unwrap());
+        runtime.report_registration(&state, CompositorHotkey::NotApplicable);
+        let report = runtime.diagnostic_snapshot(&state);
+        assert_eq!(report.settings.hotkey.primary_binding, "F13");
+        assert!(report.settings.first_run.hotkey_registered);
+        assert_eq!(
+            state.snapshot().settings.hotkey.primary_binding,
+            settings::DEFAULT_HOTKEY_BINDING
+        );
+        runtime.report_registration(&state, CompositorHotkey::Bound);
+        assert!(!state.snapshot().settings.first_run.hotkey_registered);
+        runtime
+            .control_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        runtime.report_registration(&state, CompositorHotkey::Bound);
+        assert!(state.snapshot().settings.first_run.hotkey_registered);
+        runtime.report_registration(&state, CompositorHotkey::NotBound);
+        assert!(!state.snapshot().settings.first_run.hotkey_registered);
     }
 
     #[test]
@@ -5254,6 +6505,7 @@ mod tests {
         let snapshot = state.mark_first_dictation_completed().unwrap();
 
         assert!(snapshot.settings.first_run.first_dictation_completed);
+        assert!(snapshot.settings.first_run.delivery_observed);
         assert!(snapshot.settings.first_run.microphone_permission_ready);
         assert!(snapshot.settings.first_run.input_permission_ready);
         assert!(
@@ -5271,6 +6523,10 @@ mod tests {
         let rehydrated = RuntimeSnapshot::default();
         rehydrated.set_settings_store(&app_data);
         rehydrated.apply_persisted_user_settings().unwrap();
+        let fresh = rehydrated.snapshot().settings.first_run;
+        assert!(!fresh.delivery_observed);
+        assert!(!fresh.microphone_permission_ready);
+        assert!(!fresh.input_permission_ready);
         assert!(
             rehydrated
                 .snapshot()
@@ -5394,25 +6650,16 @@ mod tests {
                 "Model registry needs verified metadata, checksums, or artifact repair".to_string()
             )
         );
-        assert_eq!(first_run.required_models.len(), 1);
-        assert!(first_run
-            .required_models
-            .iter()
-            .all(|model| model.state == settings::FirstRunModelState::Blocked));
-        assert_eq!(
-            first_run.recommended_asr_model_id.as_deref(),
-            Some("fixture-asr")
-        );
-        assert_eq!(
-            first_run.selected_asr_model_id.as_deref(),
-            Some("fixture-asr")
-        );
+        // Keep diagnostics on the candidate, without silently selecting it.
+        assert!(first_run.required_models.is_empty());
+        assert!(first_run.recommended_asr_model_id.is_none());
+        assert!(first_run.selected_asr_model_id.is_none());
         assert_eq!(first_run.asr_candidates.len(), 1);
-        assert!(first_run.asr_candidates[0].selected);
-        assert_eq!(
-            first_run.asr_candidates[0].recommendation.as_deref(),
-            Some("CPU-safe first-run default")
-        );
+        let blocked = &first_run.asr_candidates[0];
+        assert_eq!(blocked.id, "fixture-asr");
+        assert_eq!(blocked.state, settings::FirstRunModelState::Blocked);
+        assert!(!blocked.selected);
+        assert!(blocked.recommendation.is_none());
         let _ = std::fs::remove_dir_all(app_data);
     }
 
@@ -5477,6 +6724,7 @@ mod tests {
 
         assert_eq!(preflight.model_id, "fixture-asr");
         assert_eq!(preflight.state, settings::FirstRunModelState::Missing);
+        assert_eq!(preflight.download_enabled, cfg!(feature = "model-download"));
         assert!(preflight.available);
         assert_eq!(preflight.size_mb, Some(1));
         assert_eq!(preflight.source_count, 1);
@@ -5822,7 +7070,9 @@ mod tests {
     #[test]
     fn selecting_asr_model_updates_snapshot_and_persists_settings() {
         let app_data = tmp();
-        let registry_path = write_selectable_asr_registry(&app_data);
+        let registry_path = write_ready_selectable_asr_registry(&app_data);
+        std::fs::create_dir_all(app_data.join("models")).unwrap();
+        std::fs::write(app_data.join("models/fixture-gpu.bin"), b"gpu").unwrap();
         let state = RuntimeSnapshot::default();
         state.set_settings_store(&app_data);
         state.refresh_model_readiness(&registry_path, &app_data.join("models"));
@@ -6165,6 +7415,76 @@ mod tests {
     }
 
     #[test]
+    fn recommendation_requires_reviewed_metadata_even_without_downloads() {
+        let app_data = tmp();
+        let path = write_ready_selectable_asr_registry(&app_data);
+        let mut registry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        registry["models"][0]["sources"] = serde_json::json!([]);
+        registry["models"][1]["sha256"] = "TODO".into();
+        for reviewed in [true, false] {
+            registry["models"][0]["license_review_required"] = (!reviewed).into();
+            std::fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+            let models = models::ModelRegistry::load(&path).unwrap();
+            for platform in ["linux", "macos", "windows"] {
+                assert_eq!(
+                    first_run_asr_recommendation(&models, platform).map(|m| m.id.as_str()),
+                    reviewed.then_some("fixture-asr")
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn unreviewed_model_cannot_replace_the_working_selection_or_return_on_restart() {
+        let app_data = tmp();
+        let registry_path = write_ready_selectable_asr_registry(&app_data);
+        let mut registry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+        std::fs::create_dir_all(app_data.join("models")).unwrap();
+        std::fs::write(app_data.join("models/fixture-asr.onnx"), b"cpu").unwrap();
+        std::fs::write(app_data.join("models/fixture-gpu.bin"), b"gpu").unwrap();
+        let store = settings::SettingsStore::new(&app_data);
+        let mut saved = store.load().unwrap();
+        for (field, value) in [
+            ("sha256", serde_json::json!("TODO")),
+            ("license_review_required", serde_json::json!(true)),
+        ] {
+            registry["models"][1]["sha256"] = sha256_for(b"gpu").into();
+            registry["models"][1][field] = value;
+            std::fs::write(&registry_path, serde_json::to_vec(&registry).unwrap()).unwrap();
+            saved.selected_asr_model_id = Some("fixture-asr".into());
+            store.save(&saved).unwrap();
+            let state = RuntimeSnapshot::default();
+            let before = state.refresh_models(&registry_path, &app_data).unwrap();
+            assert!(matches!(
+                state.select_asr_model("fixture-gpu"),
+                Err(SelectModelError::Unavailable(_))
+            ));
+            assert_eq!(
+                state.snapshot().settings.first_run,
+                before.settings.first_run
+            );
+            assert_eq!(
+                store.load().unwrap().selected_asr_model_id,
+                saved.selected_asr_model_id
+            );
+            // A previous version allowed the same invalid choice to be saved.
+            saved.selected_asr_model_id = Some("fixture-gpu".into());
+            store.save(&saved).unwrap();
+            let restart = RuntimeSnapshot::default()
+                .refresh_models(&registry_path, &app_data)
+                .unwrap();
+            assert_eq!(
+                restart.settings.first_run.selected_asr_model_id.as_deref(),
+                Some("fixture-asr")
+            );
+        }
+        std::fs::remove_dir_all(app_data).unwrap();
+    }
+
+    #[test]
     fn selecting_unknown_asr_model_is_rejected() {
         let app_data = tmp();
         let registry_path = write_selectable_asr_registry(&app_data);
@@ -6263,6 +7583,60 @@ mod tests {
     }
 
     #[test]
+    fn replacement_processor_keeps_lexicon_hints_and_snippets_unless_disabled() {
+        struct DictionaryProbe(Arc<Mutex<Option<dictionary::DictionaryPass>>>);
+        impl pipeline::CaptureProcessor for DictionaryProbe {
+            fn set_cleanup_dial(&mut self, _: CleanupDial) {}
+
+            fn set_dictionary_pass(&mut self, pass: dictionary::DictionaryPass) {
+                *self.0.lock().unwrap() = Some(pass);
+            }
+
+            fn process_capture(
+                &mut self,
+                _: &audio::CaptureSessionSummary,
+            ) -> Result<Vec<events::SessionEvent>, pipeline::PipelineError> {
+                unreachable!("model swaps must not start capture")
+            }
+        }
+
+        for enabled in [true, false] {
+            let root = tmp();
+            let store = lexicon::PersonalLexiconStore::new(&root);
+            store.upsert("kay dense", "Kaydence", None).unwrap();
+            let mut settings = settings::AppSettings::default();
+            settings.privacy.personal_lexicon_enabled = enabled;
+            let mut runtime =
+                HotkeyRuntime::new(&root, &settings, Arc::new(CapsuleStateStore::default()))
+                    .unwrap();
+            let observed = Arc::new(Mutex::new(None));
+            for edited in [false, true] {
+                if edited {
+                    store.upsert("sig", "Regards", Some("snippet")).unwrap();
+                    runtime.update_dictionary_pass(store.to_dictionary_pass().unwrap());
+                }
+                runtime
+                    .replace_asr_processor(Box::new(DictionaryProbe(Arc::clone(&observed))))
+                    .unwrap();
+                let pass = observed.lock().unwrap().take();
+                if enabled {
+                    let pass = pass.unwrap();
+                    assert!(pass.bias_hints().contains(&"Kaydence".to_string()));
+                    assert_eq!(pass.apply_text("kay dense"), "Kaydence");
+                    assert_eq!(
+                        pass.apply_text("sig"),
+                        if edited { "Regards" } else { "sig" }
+                    );
+                } else {
+                    assert!(pass.is_none());
+                }
+            }
+            drop(runtime);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
     fn hotkey_runtime_warms_the_capture_processor_before_dictation() {
         let app_data = tmp();
         let calls = Arc::new(Mutex::new(0));
@@ -6304,6 +7678,54 @@ mod tests {
             complete_asr_runtime_update(&state, Err(AsrRuntimeUpdateError::RuntimePoisoned))
                 .unwrap_err();
         assert_eq!(lock_error, "ASR runtime lock poisoned");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quitting_drops_the_processor_even_with_a_retained_hotkey_callback() {
+        let calls = Arc::new(Mutex::new(0));
+        let runtime = HotkeyRuntime::new_wal_only(tmp())
+            .unwrap()
+            .with_processor(Box::new(WarmupProcessor {
+                calls: calls.clone(),
+            }));
+        let callback = Arc::new(Mutex::new(runtime));
+        let handle = HotkeyRuntimeHandle::default();
+        handle.set_runtime(callback.clone());
+        assert_eq!(Arc::strong_count(&calls), 2);
+        handle.release_asr_on_exit();
+        handle.release_asr_on_exit();
+        assert_eq!(Arc::strong_count(&calls), 1);
+        assert_eq!(Arc::strong_count(&callback), 1);
+    }
+
+    #[test]
+    fn destructive_history_actions_require_exclusive_idle_capture() {
+        let app_data = tmp();
+        let runtime = Arc::new(Mutex::new(HotkeyRuntime::new_wal_only(&app_data).unwrap()));
+        let handle = HotkeyRuntimeHandle::default();
+        handle.set_runtime(runtime.clone());
+        handle
+            .while_capture_idle(|| {
+                assert!(runtime.try_lock().is_err());
+                Ok(())
+            })
+            .unwrap();
+        let mut guard = runtime.lock().unwrap();
+        assert!(handle.while_capture_idle::<()>(|| panic!("busy")).is_err());
+        guard
+            .handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .unwrap();
+        drop(guard);
+        assert!(handle
+            .while_capture_idle::<()>(|| panic!("recording"))
+            .is_err());
+        runtime
+            .lock()
+            .unwrap()
+            .handle_signal(hotkeys::Signal::Release { at_ms: 200 })
+            .unwrap();
+        assert!(handle.while_capture_idle(|| Ok(())).is_ok());
     }
 
     #[test]
@@ -6370,6 +7792,83 @@ mod tests {
         let _ = runtime.handle_signal(hotkeys::Signal::Release { at_ms: 400 });
         let _ = runtime.handle_signal(hotkeys::Signal::Tick { at_ms: 700 });
         let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn app_cleanup_is_exact_persisted_and_removable_without_changing_defaults() {
+        let root = tmp();
+        let store = settings::SettingsStore::new(&root);
+        let initial = settings::UserSettingsFile {
+            hotkey_primary_binding: Some("F13".into()),
+            cleanup_default_dial: Some(CleanupDial::Light),
+            ..Default::default()
+        };
+        store.save(&initial).unwrap();
+        let app = detected_app();
+        store
+            .set_app_cleanup_rule(app.clone(), Some(CleanupDial::Raw))
+            .unwrap();
+        let loaded = settings::SettingsStore::new(&root).load().unwrap();
+        let profiles = cleanup_profiles(&loaded.app_cleanup_rules);
+        assert_eq!(profiles.resolve(&app).cleanup_dial, CleanupDial::Raw);
+        let same_name = events::AppRef {
+            id: "other.editor".into(),
+            name: app.name.clone(),
+        };
+        assert!(!profiles.resolve(&same_name).user_edited);
+        assert!(store
+            .set_app_cleanup_rule(app.clone(), Some(CleanupDial::Full))
+            .is_err());
+        assert!(store
+            .set_app_cleanup_rule(profiles::unknown_app_ref(), Some(CleanupDial::Light))
+            .is_err());
+        assert_eq!(store.load().unwrap(), loaded);
+        let rules = store
+            .set_app_cleanup_rule(app.clone(), Some(CleanupDial::Light))
+            .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].dial, CleanupDial::Light);
+        store.set_app_cleanup_rule(app, None).unwrap();
+        assert_eq!(store.load().unwrap(), initial);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changing_app_cleanup_during_capture_applies_only_to_the_next_utterance() {
+        let root = tmp();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let resolver = |dial| {
+            Box::new(profiles::SessionTargetResolver::new(
+                profiles::StaticFrontmostAppDetector::new(detected_app()),
+                cleanup_profiles(&[settings::AppCleanupRule {
+                    app: detected_app(),
+                    dial,
+                }]),
+            ))
+        };
+        let mut runtime = HotkeyRuntime::new_wal_only(&root)
+            .unwrap()
+            .with_target_resolver(resolver(CleanupDial::Raw))
+            .with_processor(Box::new(ScriptedProcessor::new(Arc::clone(&seen))))
+            .with_injector(Box::new(TestInjector::no_target()));
+        for at_ms in [0, 1000] {
+            runtime
+                .handle_signal(hotkeys::Signal::Press { at_ms })
+                .unwrap();
+            runtime.target_resolver = resolver(CleanupDial::Light);
+            runtime
+                .handle_signal(hotkeys::Signal::Release { at_ms: at_ms + 400 })
+                .unwrap();
+            runtime
+                .handle_signal(hotkeys::Signal::Tick { at_ms: at_ms + 700 })
+                .unwrap();
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![CleanupDial::Raw, CleanupDial::Light]
+        );
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -6455,6 +7954,180 @@ mod tests {
         let _ = runtime.handle_signal(hotkeys::Signal::Release { at_ms: 400 });
         let _ = runtime.handle_signal(hotkeys::Signal::Tick { at_ms: 700 });
         let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn writable_sessions_folder_protects_audio_when_parent_marker_fails() {
+        let root = tmp();
+        let sessions = root.join("sessions");
+        let id = events::SessionId::new(ulid::Ulid::new());
+        let mut store = history::HistoryStore::open(&root).unwrap();
+        let wav = audio::wal::WalWriter::create(&sessions, &id.0.to_string())
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let [blocked, fallback] = audio_exclusions(&sessions, id);
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(exclude_from_recovery(&sessions, id));
+        assert!(fallback.is_file());
+        std::fs::remove_dir(blocked).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&fallback)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+        store.sweep_retention(30, &root).unwrap();
+        assert!(wav.exists() && fallback.exists());
+        drop(store);
+        let mut store = history::HistoryStore::open(&root).unwrap();
+        assert_eq!(
+            recover_history_audio_with(&mut store, &root, |_| false).unwrap(),
+            0
+        );
+        assert!(wav.exists() && fallback.exists());
+        assert!(store.get_session(id).unwrap().is_none());
+        assert_eq!(recover_history_audio(&mut store, &root).unwrap(), 0);
+        assert!(!wav.exists() && !fallback.exists());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protected_capture_never_imports_after_both_marker_writes_fail() {
+        for restart in [false, true] {
+            let root = tmp();
+            let mut rt = HotkeyRuntime::new_wal_only(&root)
+                .unwrap()
+                .with_target_resolver(Box::new(QueueTargetResolver::new(vec![session_target(
+                    detected_app(),
+                    CleanupDial::Light,
+                )])))
+                .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+                .with_injector(Box::new(TestInjector::native(Default::default())));
+            rt.capsule_state.preview.set_enabled(true);
+            rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+                .unwrap();
+            let id = rt.recorder.active_session_id().unwrap();
+            let sessions = root.join("sessions");
+            let wav = sessions.join(format!("{}.wav", id.0));
+            for block in audio_exclusions(&sessions, id) {
+                std::fs::create_dir(block).unwrap();
+            }
+            let mut secure = TestInjector::no_target();
+            secure.field = inject::FieldKind::Secure;
+            rt.capsule_state.preview.run_pending_until_refusal(
+                &mut QueueTargetResolver::new(vec![session_target(
+                    detected_app(),
+                    CleanupDial::Light,
+                )]),
+                &secure,
+            );
+            assert!(!wav.exists() && wav.with_extension("erase").is_file());
+            for block in audio_exclusions(&sessions, id) {
+                std::fs::remove_dir(block).unwrap();
+            }
+            if !restart {
+                rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+                    .unwrap();
+                rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+                    .unwrap();
+                assert_eq!(
+                    rt.capsule_state.snapshot(current_unix_ms()).state,
+                    "refused"
+                );
+                assert!(!wav.with_extension("erase").exists());
+            }
+            drop(rt);
+            let mut store = history::HistoryStore::open(&root).unwrap();
+            assert_eq!(recover_history_audio(&mut store, &root).unwrap(), 0);
+            assert!(!wav.exists() && !wav.with_extension("erase").exists());
+            assert!(store.get_session(id).unwrap().is_none());
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn secure_release_before_focus_returns_cannot_leave_a_recoverable_wav() {
+        let root = tmp();
+        let mut rt = HotkeyRuntime::new_wal_only(&root)
+            .unwrap()
+            .with_target_resolver(Box::new(QueueTargetResolver::new(vec![session_target(
+                detected_app(),
+                CleanupDial::Light,
+            )])))
+            .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+            .with_injector(Box::new(TestInjector::native(Default::default())));
+        rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .unwrap();
+        let id = rt.recorder.active_session_id().unwrap();
+        let mut secure = TestInjector::no_target();
+        secure.field = inject::FieldKind::Secure;
+        rt.injector = Box::new(secure);
+        rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+            .unwrap();
+        assert!(audio_cleanup_marker(rt.recorder.sessions_dir(), id).is_file());
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        rt.injector = Box::new(TestInjector::native(delivered.clone()));
+        rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+            .unwrap();
+        assert!(rt.history.get_session(id).unwrap().is_none());
+        assert!(delivered.lock().unwrap().is_empty());
+        assert_eq!(
+            rt.capsule_state.snapshot(current_unix_ms()).state,
+            "refused"
+        );
+        drop(rt);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generic_purge_leaves_exclusion_until_audio_cleanup_checks_the_wav() {
+        let root = tmp();
+        let sessions = root.join("sessions");
+        let id = events::SessionId::new(ulid::Ulid::new());
+        let mut store = history::HistoryStore::open(&root).unwrap();
+        let wav = audio::wal::WalWriter::create(&sessions, &id.0.to_string())
+            .unwrap()
+            .finalize()
+            .unwrap();
+        let fallback = audio_exclusions(&sessions, id)[1].clone();
+        privacy_fs::write_private_file(&fallback, b"").unwrap();
+        store.purge_all(&root).unwrap();
+        assert!(!wav.exists() && fallback.is_file());
+        assert_eq!(recover_history_audio(&mut store, &root).unwrap(), 0);
+        assert!(!fallback.exists());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_secure_cleanup_stays_excluded_until_restart_can_erase_the_audio() {
+        let root = tmp();
+        let sessions = root.join("sessions");
+        let id = events::SessionId::new(ulid::Ulid::new());
+        let mut writer = audio::wal::WalWriter::create(&sessions, &id.0.to_string()).unwrap();
+        writer.append(&[0.1; 320]).unwrap();
+        let wav = writer.finalize().unwrap();
+        let marker = audio_cleanup_marker(&sessions, id);
+        assert!(!retire_recording(&sessions, id, |_| false));
+        assert!(std::fs::read(&marker).unwrap().is_empty());
+        {
+            let mut store = history::HistoryStore::open(&root).unwrap();
+            assert_eq!(
+                recover_history_audio_with(&mut store, &root, |_| false).unwrap(),
+                0
+            );
+            assert!(store.get_session(id).unwrap().is_none());
+            assert!(marker.exists() && wav.exists());
+        }
+        let mut store = history::HistoryStore::open(&root).unwrap();
+        assert_eq!(recover_history_audio(&mut store, &root).unwrap(), 0);
+        assert!(!marker.exists() && !wav.exists());
+        assert!(store.get_session(id).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -6763,6 +8436,197 @@ mod tests {
     }
 
     #[test]
+    fn same_app_window_change_at_preview_release_or_delivery_holds_until_explicit_retry() {
+        for stage in ["preview", "other_app", "release", "delivery"] {
+            let root = tmp();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut rt = HotkeyRuntime::new_wal_only(&root)
+                .unwrap()
+                .with_target_resolver(Box::new(QueueTargetResolver::new(vec![session_target(
+                    detected_app(),
+                    CleanupDial::Light,
+                )])))
+                .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+                .with_injector(Box::new(TestInjector::native(delivered.clone())));
+            rt.capsule_state
+                .preview
+                .set_enabled(matches!(stage, "preview" | "other_app"));
+            rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+                .unwrap();
+            let id = rt.recorder.active_session_id().unwrap();
+            let pin = rt.capture_window.original.clone();
+            if matches!(stage, "preview" | "other_app") {
+                // The second case sees app B but the original window is
+                // already current again when the later field query finishes.
+                pin.set_current(stage == "other_app");
+                rt.capsule_state.preview.run_pending_until_refusal(
+                    &mut QueueTargetResolver::new(vec![session_target(
+                        if stage == "other_app" {
+                            other_app()
+                        } else {
+                            detected_app()
+                        },
+                        CleanupDial::Light,
+                    )]),
+                    &TestInjector::native(delivered.clone()),
+                );
+            }
+            pin.set_current(stage != "release");
+            rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+                .unwrap();
+            pin.set_current(stage != "delivery");
+            rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+                .unwrap();
+            let session = rt.history.get_session(id).unwrap().unwrap();
+            assert_eq!(
+                session.held_reason,
+                Some(HoldReason::FocusChanged),
+                "{stage}"
+            );
+            assert!(delivered.lock().unwrap().is_empty());
+            let key = id.0.to_string();
+            let original = rt.capsule_state.retry_window(&key).unwrap();
+            assert!(CapsuleStateStore::default().retry_window(&key).is_none());
+            let text = session.clean_text.or(session.raw_text).unwrap();
+            pin.set_current(false);
+            assert!(retry_held_insert(
+                &mut rt.history,
+                id,
+                &text,
+                rt.injector.as_mut(),
+                false,
+                || original.matches_current()
+            )
+            .is_err());
+            assert!(delivered.lock().unwrap().is_empty());
+            pin.set_current(true);
+            retry_held_insert(
+                &mut rt.history,
+                id,
+                &text,
+                rt.injector.as_mut(),
+                false,
+                || original.matches_current(),
+            )
+            .unwrap();
+            assert_eq!(&*delivered.lock().unwrap(), &[text]);
+            drop(rt);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn unverified_fields_warn_per_app_or_refuse_under_strict_policy() {
+        for policy in [
+            inject::UnknownFieldPolicy::Lenient,
+            inject::UnknownFieldPolicy::Strict,
+        ] {
+            let root = tmp();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut injector = TestInjector::native(delivered.clone());
+            injector.field = inject::FieldKind::Unknown;
+            let mut rt = HotkeyRuntime::new_wal_only(&root)
+                .unwrap()
+                .with_target_resolver(Box::new(QueueTargetResolver::new(vec![session_target(
+                    detected_app(),
+                    CleanupDial::Light,
+                )])))
+                .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+                .with_injector(Box::new(injector));
+            rt.unknown_field_policy = policy;
+            rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+                .unwrap();
+            let id = rt.recorder.active_session_id().unwrap();
+            rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+                .unwrap();
+            rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+                .unwrap();
+            let snap = rt.capsule_state.snapshot(current_unix_ms());
+            if policy == inject::UnknownFieldPolicy::Lenient {
+                assert_eq!(snap.state, "delivered");
+                let reason = snap.reason.unwrap();
+                assert!(
+                    reason.contains("Field unverified") && reason.contains(&detected_app().name)
+                );
+                assert_eq!(delivered.lock().unwrap().len(), 1);
+            } else {
+                assert_eq!(snap.state, "refused");
+                assert!(rt.history.get_session(id).unwrap().is_none());
+                assert!(delivered.lock().unwrap().is_empty());
+            }
+            drop(rt);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn focus_policy_persists_only_when_the_capture_owner_can_apply_it() {
+        use settings::UnknownFocusPolicy::{Refuse, WarnAndAllow};
+        let root = tmp();
+        let state = RuntimeSnapshot::default();
+        let rt = Arc::new(Mutex::new(HotkeyRuntime::new_wal_only(&root).unwrap()));
+        let owner = HotkeyRuntimeHandle::default();
+        owner.set_runtime(rt.clone());
+        assert!(owner.update_focus_policy(&state, Refuse).is_err());
+        state.set_settings_store(&root);
+        assert_eq!(
+            owner
+                .update_focus_policy(&state, Refuse)
+                .unwrap()
+                .settings
+                .injection
+                .unknown_focus_policy,
+            Refuse
+        );
+        let mut active = rt.lock().unwrap();
+        assert_eq!(
+            active.unknown_field_policy,
+            inject::UnknownFieldPolicy::Strict
+        );
+        assert!(owner.update_focus_policy(&state, WarnAndAllow).is_err());
+        active
+            .handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .unwrap();
+        drop(active);
+        assert!(owner.update_focus_policy(&state, WarnAndAllow).is_err());
+        assert_eq!(
+            state
+                .settings_store()
+                .unwrap()
+                .load()
+                .unwrap()
+                .unknown_focus_policy,
+            Some(Refuse)
+        );
+        rt.lock()
+            .unwrap()
+            .handle_signal(hotkeys::Signal::Release { at_ms: 100 })
+            .unwrap();
+        owner.update_focus_policy(&state, WarnAndAllow).unwrap();
+        assert_eq!(
+            rt.lock().unwrap().unknown_field_policy,
+            inject::UnknownFieldPolicy::Lenient
+        );
+        drop((owner, rt));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_missing_and_evicted_windows_are_copy_only() {
+        let store = CapsuleStateStore::default();
+        assert!(!inject::WindowBinding::default().matches_current());
+        store.remember_window("unknown", &inject::WindowBinding::default());
+        assert!(store.retry_window("unknown").is_none());
+        for i in 0..33 {
+            store.remember_window(&i.to_string(), &inject::WindowBinding::test_window());
+        }
+        assert!(store.retry_window("0").is_none());
+        assert!(store.retry_window("1").is_some());
+        store.forget_window("1");
+        assert!(store.retry_window("1").is_none());
+    }
+
+    #[test]
     fn hotkey_runtime_holds_when_target_identity_is_unknown() {
         let app_data = tmp();
         let delivered = Arc::new(Mutex::new(Vec::new()));
@@ -6822,6 +8686,537 @@ mod tests {
     }
 
     #[test]
+    fn capture_limit_is_session_bound_and_preserves_the_override_and_tail() {
+        use hotkeys::{CaptureState, Signal};
+        for mode in [
+            settings::HotkeyModeSetting::Toggle,
+            settings::HotkeyModeSetting::PushToTalk,
+        ] {
+            let root = tmp();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut rt = HotkeyRuntime::new_wal_only(&root)
+                .unwrap()
+                .with_processor(Box::new(ScriptedProcessor::new(seen.clone())));
+            rt.set_hotkey_mode(mode, settings::CaptureSettings::default())
+                .unwrap();
+            rt.handle_signal(Signal::Press { at_ms: 0 }).unwrap();
+            let cancelled = rt.recorder.active_session_id().unwrap();
+            rt.handle_signal(Signal::Chord { at_ms: 10 }).unwrap();
+            rt.handle_shortcut_signal(
+                HotkeyShortcutRole::CleanupOverride,
+                Signal::Press { at_ms: 100 },
+            )
+            .unwrap();
+            let active = rt.recorder.active_session_id().unwrap();
+            let limit = 100 + hotkeys::control::CONTROL_CAPTURE_LIMIT_MS;
+            assert!(rt.stop_at_limit(cancelled, limit).is_none());
+            assert_eq!(
+                rt.stop_at_limit(active, limit).unwrap().0,
+                Some(limit + 300)
+            );
+            assert!(rt.stop_at_limit(active, limit).is_none());
+            assert!(matches!(
+                rt.coordinator.state(),
+                CaptureState::Finalizing { .. }
+            ));
+            rt.handle_signal(Signal::Tick { at_ms: limit + 300 })
+                .unwrap();
+            assert!(rt.is_idle());
+            assert_eq!(*seen.lock().unwrap(), vec![CleanupDial::Raw]);
+            assert!(rt.history.session_has_audio(active).unwrap());
+            drop(rt);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn tail_is_run_exactly_once_if_the_worker_cannot_start() {
+        let count = std::cell::Cell::new(0);
+        launch_tail(
+            || count.set(count.get() + 1),
+            |_| Err(std::io::ErrorKind::WouldBlock.into()),
+        );
+        assert_eq!(count.get(), 1);
+        launch_tail(
+            || count.set(count.get() + 1),
+            |job| {
+                job();
+                Ok(())
+            },
+        );
+        assert_eq!(count.get(), 2);
+    }
+
+    #[test]
+    fn control_stop_waits_for_a_busy_recorder_and_ends_a_short_toggle() {
+        use hotkeys::{ControlCommand, Signal};
+        let root = tmp();
+        let mut rt = HotkeyRuntime::new_wal_only(&root).unwrap();
+        let capsule = rt.capsule_state.clone();
+        rt.set_hotkey_mode(
+            settings::HotkeyModeSetting::Toggle,
+            settings::CaptureSettings::default(),
+        )
+        .unwrap();
+        rt.handle_signal(Signal::Press { at_ms: 0 }).unwrap();
+        let rt = Arc::new(Mutex::new(rt));
+        for (command, expected) in [
+            (ControlCommand::Toggle, "recording"),
+            (ControlCommand::Stop, "idle"),
+        ] {
+            let poll = rt.lock().unwrap();
+            let writer = rt.clone();
+            let mirror = Arc::clone(&capsule);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                control_step_on_wait(&writer, &mirror, command, 20, || tx.send(()).unwrap())
+                    .unwrap()
+                    .1
+            });
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(poll);
+            assert_eq!(worker.join().unwrap(), expected);
+        }
+        assert!(rt.lock().unwrap().is_idle());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn capture_errors_leave_a_sanitized_terminal_state_and_preserve_recoverable_audio() {
+        struct Failure;
+        impl pipeline::CaptureProcessor for Failure {
+            fn set_cleanup_dial(&mut self, _: CleanupDial) {}
+            fn process_capture(
+                &mut self,
+                _: &audio::CaptureSessionSummary,
+            ) -> Result<Vec<events::SessionEvent>, pipeline::PipelineError> {
+                Err(audio::wal::WalError::NotRecoverable("private-path".into()).into())
+            }
+        }
+        let root = tmp();
+        let mut rt = HotkeyRuntime::new_wal_only(&root)
+            .unwrap()
+            .with_processor(Box::new(Failure));
+        std::fs::write(root.join("sessions"), b"blocked").unwrap();
+        assert!(rt
+            .handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .is_err());
+        assert!(rt.is_idle());
+        let error = rt.capsule_state.snapshot(current_unix_ms());
+        assert_eq!(error.state, "error");
+        assert!(!error.reason.unwrap().contains(root.to_str().unwrap()));
+        std::fs::remove_file(root.join("sessions")).unwrap();
+        rt.handle_signal(hotkeys::Signal::Press { at_ms: 10 })
+            .unwrap();
+        let id = rt.recorder.active_session_id().unwrap();
+        rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+            .unwrap();
+        rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+            .unwrap();
+        let error = rt.capsule_state.snapshot(current_unix_ms());
+        assert_eq!(error.state, "error");
+        assert!(!error.reason.unwrap().contains("private-path"));
+        assert!(rt.is_idle());
+        let row = rt.history.get_session(id).unwrap().unwrap();
+        assert!(Path::new(&row.audio_path.unwrap()).exists());
+        assert!(!row.failure.unwrap().error.contains("private-path"));
+        drop(rt);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn confirmed_delivery_remains_sent_when_history_cannot_commit() {
+        for (ephemeral, should_send, blocked) in [
+            (true, true, "audio_persisted"),
+            (false, true, "audio_persisted"),
+            (true, true, "raw_final"),
+            (false, true, "raw_final"),
+            (true, false, "raw_final"),
+        ] {
+            let root = tmp();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut rt = HotkeyRuntime::new_wal_only(&root)
+                .unwrap()
+                .with_target_resolver(Box::new(QueueTargetResolver::new(vec![session_target(
+                    detected_app(),
+                    CleanupDial::Light,
+                )])))
+                .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+                .with_injector(Box::new(if should_send {
+                    TestInjector::native(delivered.clone())
+                } else {
+                    TestInjector::no_target()
+                }));
+            rt.ephemeral_wal_enabled = ephemeral;
+            rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+                .unwrap();
+            let id = rt.recorder.active_session_id().unwrap();
+            // Force a local write failure at a specific point in the event stream.
+            rusqlite::Connection::open(root.join(history::HISTORY_DB_FILE))
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TRIGGER fail_history BEFORE INSERT ON session_events
+                            WHEN NEW.event_type = '{blocked}'
+                            BEGIN SELECT RAISE(ABORT, 'sensitive storage details'); END;",
+                ))
+                .unwrap();
+            rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+                .unwrap();
+            let finalization = rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 });
+            let snap = rt.capsule_state.snapshot(current_unix_ms());
+            if should_send {
+                finalization.unwrap();
+                assert_eq!(*delivered.lock().unwrap(), vec!["Hello captain."]);
+                assert!(rt.take_first_dictation_completion());
+                assert_eq!(snap.state, "delivered");
+                assert_eq!(
+                    snap.reason.as_deref(),
+                    Some("Sent. Could not save complete history.")
+                );
+                assert!(rt.history.list_held_sessions(1).unwrap().is_empty());
+                assert_eq!(
+                    rt.history.get_session(id).unwrap().unwrap().injected_method,
+                    Some(InjectMethod::Native)
+                );
+            } else {
+                assert!(finalization.is_err());
+                assert!(delivered.lock().unwrap().is_empty());
+                assert_eq!(snap.state, "error");
+                assert!(!rt.take_first_dictation_completion());
+            }
+            assert_eq!(
+                root.join("sessions").join(format!("{}.wav", id.0)).exists(),
+                !should_send || !ephemeral
+            );
+            drop(rt);
+            if !ephemeral && blocked == "audio_persisted" {
+                rusqlite::Connection::open(root.join(history::HISTORY_DB_FILE))
+                    .unwrap()
+                    .execute_batch("DROP TRIGGER fail_history")
+                    .unwrap();
+                let mut store = history::HistoryStore::open(&root).unwrap();
+                assert_eq!(recover_history_audio(&mut store, &root).unwrap(), 1);
+                let row = store.get_session(id).unwrap().unwrap();
+                assert!(row.audio_path.is_some() && row.failure.is_none());
+                assert_eq!(row.injected_method, Some(InjectMethod::Native));
+                assert_eq!(recover_history_audio(&mut store, &root).unwrap(), 0);
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn secure_start_stays_private_after_focus_changes_or_finalization_fails() {
+        for fail_finalize in [false, true] {
+            let root = tmp();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut secure = TestInjector::native(delivered.clone());
+            secure.field = inject::FieldKind::Secure;
+            let mut rt = HotkeyRuntime::new_wal_only(&root)
+                .unwrap()
+                .with_target_resolver(Box::new(QueueTargetResolver::new(vec![session_target(
+                    detected_app(),
+                    CleanupDial::Light,
+                )])))
+                .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+                .with_injector(Box::new(secure));
+            rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+                .unwrap();
+            let id = rt.recorder.active_session_id().unwrap();
+            let marker = audio_cleanup_marker(rt.recorder.sessions_dir(), id);
+            assert!(marker.exists());
+            assert!(rt.history.get_session(id).unwrap().is_none());
+            rt.injector = Box::new(TestInjector::native(delivered.clone()));
+            rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+                .unwrap();
+            if fail_finalize {
+                // Lose the writer but leave the WAV, as for a failed drain.
+                rt.recorder = audio::WalCaptureRuntime::new_wal_only(&root);
+            }
+            let result = rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 });
+            assert_eq!(result.is_err(), fail_finalize);
+            assert!(rt.is_idle() && delivered.lock().unwrap().is_empty());
+            assert!(!marker.exists());
+            assert!(!root.join("sessions").join(format!("{}.wav", id.0)).exists());
+            assert!(rt.history.get_session(id).unwrap().is_none());
+            assert_eq!(
+                rt.capsule_state.snapshot(current_unix_ms()).state,
+                if fail_finalize { "error" } else { "refused" }
+            );
+            drop(rt);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn secure_preview_stays_private_after_returning_to_the_editor_or_restarting() {
+        for restart in [false, true] {
+            let root = tmp();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut rt = HotkeyRuntime::new_wal_only(&root)
+                .unwrap()
+                .with_target_resolver(Box::new(QueueTargetResolver::new(vec![session_target(
+                    detected_app(),
+                    CleanupDial::Light,
+                )])))
+                .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+                .with_injector(Box::new(TestInjector::native(delivered.clone())));
+            rt.capsule_state.preview.set_enabled(true);
+            rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+                .unwrap();
+            let id = rt.recorder.active_session_id().unwrap();
+            let marker = audio_cleanup_marker(rt.recorder.sessions_dir(), id);
+            let wav = root.join("sessions").join(format!("{}.wav", id.0));
+            assert!(!marker.exists());
+            let mut secure = TestInjector::native(delivered.clone());
+            secure.field = inject::FieldKind::Secure;
+            rt.capsule_state.preview.run_pending_until_refusal(
+                &mut QueueTargetResolver::new(vec![session_target(
+                    other_app(),
+                    CleanupDial::Light,
+                )]),
+                &secure,
+            );
+            assert!(marker.exists() && wav.exists());
+            rt.capsule_state.preview.set_enabled(false);
+            if restart {
+                drop(rt);
+                let mut store = history::HistoryStore::open(&root).unwrap();
+                assert_eq!(recover_history_audio(&mut store, &root).unwrap(), 0);
+                assert!(store.get_session(id).unwrap().is_none());
+            } else {
+                rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+                    .unwrap();
+                rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+                    .unwrap();
+                let snap = rt.capsule_state.snapshot(current_unix_ms());
+                assert_eq!(snap.state, "refused");
+                assert_eq!(snap.utterance_id, Some(id.0.to_string()));
+                assert!(snap.expires_at_ms.is_some());
+                assert!(rt.history.get_session(id).unwrap().is_none());
+                drop(rt);
+            }
+            assert!(delivered.lock().unwrap().is_empty());
+            assert!(!marker.exists() && !wav.exists());
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn secure_refusal_without_committed_words_has_no_keep_action_or_timer() {
+        let root = tmp();
+        let mut secure = TestInjector::native(Default::default());
+        secure.field = inject::FieldKind::Secure;
+        let mut rt = HotkeyRuntime::new_wal_only(&root)
+            .unwrap()
+            .with_injector(Box::new(secure));
+        rt.capsule_state.preview.set_enabled(true);
+        rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .unwrap();
+        let id = rt.recorder.active_session_id().unwrap();
+        rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+            .unwrap();
+        rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+            .unwrap();
+        let snap = rt.capsule_state.snapshot(current_unix_ms());
+        assert_eq!(snap.state, "refused");
+        assert!(snap.utterance_id.is_none() && snap.expires_at_ms.is_none());
+        assert!(rt
+            .capsule_state
+            .transient_refused
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(rt.history.get_session(id).unwrap().is_none());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn later_secure_probes_are_terminal_but_ordinary_insert_failure_remains_recoverable() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Probe {
+            Capabilities,
+            Native,
+            PartialNative,
+            NewApp,
+            OrdinaryFailure,
+        }
+        struct Backend(Probe, std::cell::Cell<usize>);
+        impl inject::TextInjector for Backend {
+            fn capture_window(&self) -> inject::WindowBinding {
+                inject::WindowBinding::test_window()
+            }
+            fn focused_field(&self) -> inject::FieldKind {
+                self.1.set(self.1.get() + 1);
+                if self.0 == Probe::NewApp && self.1.get() == 5 {
+                    return inject::FieldKind::Secure;
+                }
+                inject::FieldKind::Editable
+            }
+            fn caps(&self) -> inject::InjectorCaps {
+                inject::InjectorCaps {
+                    native_text_insert: true,
+                    keystroke: inject::KeystrokeChannel::MacOsEvent,
+                    clipboard: true,
+                }
+            }
+            fn checked_caps(
+                &self,
+                _: inject::UnknownFieldPolicy,
+            ) -> Result<inject::InjectorCaps, inject::InjectError> {
+                if self.0 == Probe::Capabilities {
+                    return Err(inject::InjectError::SecureField);
+                }
+                Ok(self.caps())
+            }
+            fn insert_native(&mut self, _: &str) -> Result<(), inject::InjectError> {
+                match self.0 {
+                    Probe::Native => Err(inject::InjectError::SecureField),
+                    Probe::PartialNative => Err(inject::InjectError::PartialSecureField),
+                    Probe::OrdinaryFailure => {
+                        Err(inject::InjectError::Message("target offline".into()))
+                    }
+                    _ => {
+                        panic!("a refused capability or changed target must never reach insertion")
+                    }
+                }
+            }
+            fn synth_text(&mut self, _: &str) -> Result<(), inject::InjectError> {
+                panic!("unexpected fallback")
+            }
+            fn paste_clipboard(&mut self, _: &str) -> Result<(), inject::InjectError> {
+                panic!("unexpected fallback")
+            }
+        }
+        for probe in [
+            Probe::Capabilities,
+            Probe::Native,
+            Probe::PartialNative,
+            Probe::NewApp,
+            Probe::OrdinaryFailure,
+        ] {
+            let root = tmp();
+            let current = if probe == Probe::NewApp {
+                other_app()
+            } else {
+                detected_app()
+            };
+            let mut rt = HotkeyRuntime::new_wal_only(&root)
+                .unwrap()
+                .with_target_resolver(Box::new(QueueTargetResolver::new(vec![
+                    session_target(detected_app(), CleanupDial::Light),
+                    session_target(current, CleanupDial::Light),
+                ])))
+                .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+                .with_injector(Box::new(Backend(probe, std::cell::Cell::new(0))));
+            rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+                .unwrap();
+            let id = rt.recorder.active_session_id().unwrap();
+            rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+                .unwrap();
+            rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+                .unwrap();
+            let snap = rt.capsule_state.snapshot(current_unix_ms());
+            let row = rt.history.get_session(id).unwrap();
+            let wav = root.join("sessions").join(format!("{}.wav", id.0));
+            if probe == Probe::OrdinaryFailure {
+                let row = row.unwrap();
+                assert_eq!(row.failure.unwrap().stage, events::Stage::Inject);
+                assert!(row.raw_text.is_some() && row.clean_text.is_some() && wav.exists());
+                assert_eq!(snap.state, "error");
+            } else {
+                assert!(row.is_none() && !wav.exists());
+                assert_eq!(snap.state, "refused");
+                assert!(snap.text.is_none() && snap.raw_text.is_none());
+                let kept = rt
+                    .capsule_state
+                    .resolve_transient_recovery(
+                        &id.0.to_string(),
+                        RecoveryAction::Keep,
+                        current_unix_ms(),
+                    )
+                    .unwrap();
+                assert!(!kept.text.is_empty());
+                assert_eq!(kept.target_app.is_none(), probe == Probe::PartialNative);
+                assert_eq!(
+                    kept.target_identity.is_none(),
+                    probe == Probe::PartialNative
+                );
+            }
+            drop(rt);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn late_secure_field_refusal_never_commits_transcript_before_the_last_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct LateSecure(Arc<AtomicUsize>, PathBuf);
+        impl inject::TextInjector for LateSecure {
+            fn capture_window(&self) -> inject::WindowBinding {
+                inject::WindowBinding::test_window()
+            }
+            fn focused_field(&self) -> inject::FieldKind {
+                // Start, release, tail and pre-persist probes all pass.
+                // The final delivery probe alone sees the protected field.
+                if self.0.fetch_add(1, Ordering::Relaxed) < 4 {
+                    return inject::FieldKind::Editable;
+                }
+                // Verify that no transcript was written and then deleted.
+                let store = history::HistoryStore::open(&self.1).unwrap();
+                let rows = store.list_recent(1).unwrap();
+                assert_eq!(rows[0].event_count, 1);
+                assert!(rows[0].raw_text.is_none() && rows[0].clean_text.is_none());
+                inject::FieldKind::Secure
+            }
+            fn caps(&self) -> inject::InjectorCaps {
+                panic!("secure field")
+            }
+            fn insert_native(&mut self, _: &str) -> Result<(), inject::InjectError> {
+                panic!("secure field")
+            }
+            fn synth_text(&mut self, _: &str) -> Result<(), inject::InjectError> {
+                panic!("secure field")
+            }
+        }
+        let root = tmp();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut rt = HotkeyRuntime::new_wal_only(&root)
+            .unwrap()
+            .with_target_resolver(Box::new(QueueTargetResolver::new(vec![session_target(
+                detected_app(),
+                CleanupDial::Light,
+            )])))
+            .with_processor(Box::new(ScriptedProcessor::new(Default::default())))
+            .with_injector(Box::new(LateSecure(probes.clone(), root.clone())));
+        rt.capsule_state.preview.set_enabled(true);
+        rt.handle_signal(hotkeys::Signal::Press { at_ms: 0 })
+            .unwrap();
+        assert_eq!(probes.load(Ordering::Relaxed), 1, "share one start verdict");
+        let id = rt.recorder.active_session_id().unwrap();
+        rt.handle_signal(hotkeys::Signal::Release { at_ms: 400 })
+            .unwrap();
+        rt.handle_signal(hotkeys::Signal::Tick { at_ms: 700 })
+            .unwrap();
+        assert!(!root.join("sessions").join(format!("{}.wav", id.0)).exists());
+        assert!(rt.history.events_for_session(id).unwrap().is_empty());
+        assert!(rt.history.list_held_sessions(1).unwrap().is_empty());
+        let now = current_unix_ms();
+        let snap = rt.capsule_state.snapshot(now);
+        assert_eq!(snap.state, "refused");
+        assert!(snap.text.is_none() && snap.raw_text.is_none());
+        assert!(rt.capsule_state.list_transient(now).is_empty());
+        assert_eq!(
+            rt.capsule_state.snapshot(now + SECURE_REFUSAL_TTL_MS).state,
+            "idle"
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn secure_field_refusal_never_persists_transcript_or_wal_to_disk() {
         let app_data = tmp();
         let delivered = Arc::new(Mutex::new(Vec::new()));
@@ -6870,12 +9265,24 @@ mod tests {
         let snap = runtime.capsule_state.snapshot(now_ms);
         assert_eq!(snap.state, "refused");
         assert_eq!(snap.reason.as_deref(), Some("secure_field"));
-        assert_eq!(snap.text.as_deref(), Some("Hello captain."));
+        assert!(snap.text.is_none() && snap.raw_text.is_none());
         assert!(snap.expires_at_ms.is_some());
 
         let transient = runtime.capsule_state.list_transient(now_ms);
-        assert_eq!(transient.len(), 1);
-        assert!(transient[0].transient_only);
+        assert!(transient.is_empty());
+        assert!(runtime
+            .capsule_state
+            .resolve_transient_recovery(&id.0.to_string(), RecoveryAction::Copy, now_ms)
+            .is_none());
+        assert_eq!(
+            runtime
+                .capsule_state
+                .transient_refused
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // 5. Expires cleanly after 15 seconds.
         let expired = runtime
@@ -6890,6 +9297,370 @@ mod tests {
             "idle"
         );
         let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn refusal_disappears_unless_explicitly_kept() {
+        let store = Arc::new(CapsuleStateStore::default());
+        let now = any_unix_ms();
+        for id in ["keep", "expire"] {
+            let snap = store.record_transient_refusal(HeldUtteranceDto {
+                id: id.into(),
+                text: "secret".into(),
+                raw_text: "raw".into(),
+                reason: "secure_field".into(),
+                status: "refused".into(),
+                created_at_ms: now,
+                expires_at_ms: Some(now + SECURE_REFUSAL_TTL_MS),
+                transient_only: true,
+                target_app: None,
+                target_identity: None,
+            });
+            assert!(snap.text.is_none() && snap.raw_text.is_none());
+        }
+        assert!(store.list_transient(now).is_empty());
+        assert!(store
+            .resolve_transient_recovery("keep", RecoveryAction::Insert, now)
+            .is_none());
+        let entry = store
+            .resolve_transient_recovery("keep", RecoveryAction::Keep, now)
+            .unwrap();
+        assert_eq!(
+            store.resolve_transient_recovery("keep", RecoveryAction::Keep, now),
+            Some(entry.clone())
+        );
+        assert_eq!(entry.text, "secret");
+        store.expire_refusal("keep");
+        store.expire_refusal("expire");
+        assert_eq!(store.snapshot(now).state, "idle");
+        assert_eq!(
+            store.list_transient(now + SECURE_REFUSAL_TTL_MS),
+            vec![entry]
+        );
+        assert!(store
+            .resolve_transient_recovery("expire", RecoveryAction::Keep, now)
+            .is_none());
+        assert!(store
+            .resolve_transient_recovery("keep", RecoveryAction::Insert, now)
+            .is_some());
+        assert_eq!(store.list_transient(now).len(), 1);
+    }
+
+    #[test]
+    fn retry_expires_and_does_not_invent_microphone_access() {
+        assert!(!retry_fresh(None, 10));
+        assert!(!retry_fresh(Some(100), 99));
+        assert!(retry_fresh(Some(100), 1600));
+        assert!(!retry_fresh(Some(100), 1601));
+        let state = RuntimeSnapshot::default();
+        state.mark_retry_delivered();
+        let proof = state.snapshot().settings.first_run;
+        assert!(proof.delivery_observed);
+        assert!(!proof.microphone_permission_ready);
+        assert!(!proof.first_dictation_completed);
+    }
+
+    #[test]
+    fn partial_retry_keeps_a_copy_but_cannot_be_inserted_twice() {
+        struct Partial;
+        impl inject::TextInjector for Partial {
+            fn caps(&self) -> inject::InjectorCaps {
+                inject::InjectorCaps {
+                    native_text_insert: true,
+                    keystroke: inject::KeystrokeChannel::None,
+                    clipboard: false,
+                }
+            }
+            fn focused_field(&self) -> inject::FieldKind {
+                inject::FieldKind::Editable
+            }
+            fn insert_native(&mut self, _: &str) -> Result<(), inject::InjectError> {
+                Err(inject::InjectError::PartialSecureField)
+            }
+            fn synth_text(&mut self, _: &str) -> Result<(), inject::InjectError> {
+                unreachable!()
+            }
+        }
+        let store = Arc::new(CapsuleStateStore::default());
+        let now = any_unix_ms();
+        store.record_transient_refusal(HeldUtteranceDto {
+            id: "transient".into(),
+            text: "in memory".into(),
+            raw_text: "in memory".into(),
+            reason: "secure_field".into(),
+            status: "refused".into(),
+            created_at_ms: now,
+            expires_at_ms: Some(now + SECURE_REFUSAL_TTL_MS),
+            transient_only: true,
+            target_app: Some(detected_app().name),
+            target_identity: Some(detected_app()),
+        });
+        let entry = store
+            .resolve_transient_recovery("transient", RecoveryAction::Keep, now)
+            .unwrap();
+        // No pin after restart and the same app's other window both fail closed.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut native = TestInjector::native(sent.clone());
+        assert!(retry_transient(&store, &entry, &mut native).is_err());
+        let pin = inject::WindowBinding::test_window();
+        store.remember_window(&entry.id, &pin);
+        pin.set_current(false);
+        assert!(retry_transient(&store, &entry, &mut native).is_err());
+        assert!(sent.lock().unwrap().is_empty());
+        pin.set_current(true);
+        assert!(retry_transient(&store, &entry, &mut TestInjector::no_target()).is_err());
+        assert!(store.list_transient(now)[0].target_identity.is_some());
+        assert!(retry_transient(&store, &entry, &mut Partial).is_err());
+        let copy = store
+            .resolve_transient_recovery("transient", RecoveryAction::Copy, now)
+            .unwrap();
+        assert_eq!(copy.text, "in memory");
+        assert_eq!(copy.reason, "delivery_unconfirmed");
+        assert!(copy.target_identity.is_none() && copy.target_app.is_none());
+        let root = tmp();
+        let mut db = history::HistoryStore::open(&root).unwrap();
+        let id = events::SessionId::new(ulid::Ulid::new());
+        db.record_event(&events::SessionEvent::Held {
+            id,
+            reason: HoldReason::FocusChanged,
+        })
+        .unwrap();
+        assert!(retry_held_insert(&mut db, id, "once", &mut Partial, true, || true).is_err());
+        assert!(db.list_held_sessions(1).unwrap().is_empty());
+        assert!(db.get_session(id).unwrap().unwrap().failure.is_some());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_requires_a_known_matching_app_identity() {
+        let editor = detected_app();
+        let mut other = editor.clone();
+        other.id.push_str("-other");
+        let unknown = profiles::unknown_app_ref();
+        assert!(retry_target_matches(Some(&editor), Some(&editor)));
+        assert!(!retry_target_matches(Some(&editor), Some(&other)));
+        assert!(!retry_target_matches(Some(&editor), None));
+        assert!(!retry_target_matches(None, Some(&editor)));
+        assert!(!retry_target_matches(Some(&unknown), Some(&unknown)));
+    }
+
+    #[test]
+    fn second_desktop_cannot_sweep_an_active_recording_but_restart_can_recover() {
+        let root = tmp();
+        let first = history::DesktopOwner::acquire(&root).unwrap();
+        let id = events::SessionId::new(ulid::Ulid::new());
+        let sessions = root.join("sessions");
+        let writer = audio::wal::WalWriter::create(&sessions, &id.0.to_string()).unwrap();
+        assert!(exclude_from_recovery(&sessions, id));
+        let mut history = history::HistoryStore::open(&root).unwrap();
+        assert!(history::DesktopOwner::acquire(&root).is_err());
+        assert!(history::DesktopOwner::acquire(&root).is_err());
+        let path = writer.finalize().unwrap();
+        assert!(path.exists());
+        drop(first);
+        let next = history::DesktopOwner::acquire(&root).unwrap();
+        recover_history_audio(&mut history, &root).unwrap();
+        assert!(!path.exists());
+        drop(next);
+        drop(history);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn held_retry_claim_survives_restart_without_offering_a_duplicate() {
+        let root = tmp();
+        let id = events::SessionId::new(ulid::Ulid::new());
+        let mut store = history::HistoryStore::open(&root).unwrap();
+        store
+            .record_events(&[
+                events::SessionEvent::RawFinal {
+                    id,
+                    text: "original".into(),
+                },
+                events::SessionEvent::Held {
+                    id,
+                    reason: HoldReason::FocusChanged,
+                },
+            ])
+            .unwrap();
+        assert_eq!(
+            store.claim_held_retry(id).unwrap(),
+            Some(HoldReason::FocusChanged)
+        );
+        let other = history::HistoryStore::open(&root).unwrap();
+        assert_eq!(other.claim_held_retry(id).unwrap(), None);
+        drop(other);
+        drop(store);
+        let reopened = history::HistoryStore::open(&root).unwrap();
+        assert!(reopened.list_held_sessions(1).unwrap().is_empty());
+        let row = reopened.get_session(id).unwrap().unwrap();
+        assert_eq!(row.raw_text.as_deref(), Some("original"));
+        assert!(row.failure.unwrap().error.contains("unconfirmed"));
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retry_confirmation_failure_does_not_repeat_the_insertion_or_keep_ephemeral_audio() {
+        for ephemeral in [true, false] {
+            let root = tmp();
+            let id = events::SessionId::new(ulid::Ulid::new());
+            let mut store = history::HistoryStore::open(&root).unwrap();
+            let path = audio::wal::WalWriter::create(&root.join("sessions"), &id.0.to_string())
+                .unwrap()
+                .finalize()
+                .unwrap();
+            store
+                .record_events(&[
+                    events::SessionEvent::AudioPersisted {
+                        id,
+                        wal_path: path.display().to_string(),
+                    },
+                    events::SessionEvent::Held {
+                        id,
+                        reason: HoldReason::FocusChanged,
+                    },
+                ])
+                .unwrap();
+            rusqlite::Connection::open(store.path().unwrap())
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER fail_confirm BEFORE INSERT ON session_events
+                 WHEN NEW.event_type = 'injected' BEGIN SELECT RAISE(ABORT, 'test'); END;",
+                )
+                .unwrap();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut injector = TestInjector::native(Arc::clone(&sent));
+            let warning =
+                retry_held_insert(&mut store, id, "once", &mut injector, ephemeral, || true)
+                    .unwrap();
+            assert!(warning.unwrap().starts_with("Sent."));
+            drop(store);
+            let mut reopened = history::HistoryStore::open(&root).unwrap();
+            assert_eq!(
+                reopened.get_session(id).unwrap().unwrap().injected_method,
+                Some(InjectMethod::Native)
+            );
+            assert!(reopened.list_held_sessions(1).unwrap().is_empty());
+            assert!(
+                retry_held_insert(&mut reopened, id, "once", &mut injector, ephemeral, || true)
+                    .is_err()
+            );
+            assert_eq!(*sent.lock().unwrap(), vec!["once"]);
+            assert_eq!(path.exists(), !ephemeral);
+            drop(reopened);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn held_retry_deletes_only_on_success_and_respects_playback_retention() {
+        for ephemeral in [true, false] {
+            let root = tmp();
+            let mut store = history::HistoryStore::open(&root).unwrap();
+            let id = events::SessionId::new(ulid::Ulid::new());
+            let path = audio::wal::WalWriter::create(&root.join("sessions"), &id.0.to_string())
+                .unwrap()
+                .finalize()
+                .unwrap();
+            store
+                .record_events(&[
+                    events::SessionEvent::AudioPersisted {
+                        id,
+                        wal_path: path.display().to_string(),
+                    },
+                    events::SessionEvent::Held {
+                        id,
+                        reason: HoldReason::FocusChanged,
+                    },
+                ])
+                .unwrap();
+            let mut unavailable = TestInjector::no_target();
+            assert!(retry_held_insert(
+                &mut store,
+                id,
+                "hello",
+                &mut unavailable,
+                ephemeral,
+                || true
+            )
+            .is_err());
+            assert!(path.exists());
+            assert!(store.session_has_audio(id).unwrap());
+            assert_eq!(store.list_held_sessions(1).unwrap().len(), 1);
+            unavailable.field = inject::FieldKind::Editable;
+            assert!(retry_held_insert(
+                &mut store,
+                id,
+                "hello",
+                &mut unavailable,
+                ephemeral,
+                || true
+            )
+            .is_err());
+            assert_eq!(store.list_held_sessions(1).unwrap().len(), 1);
+
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut target = TestInjector::native(Arc::clone(&delivered));
+            assert!(
+                retry_held_insert(&mut store, id, "hello", &mut target, ephemeral, || false)
+                    .is_err()
+            );
+            assert!(delivered.lock().unwrap().is_empty());
+            assert_eq!(store.list_held_sessions(1).unwrap().len(), 1);
+            let reason =
+                retry_held_insert(&mut store, id, "hello", &mut target, ephemeral, || true)
+                    .unwrap();
+            assert!(reason.is_none());
+            assert_eq!(*delivered.lock().unwrap(), vec!["hello"]);
+            assert!(discard_persisted_hold(&mut store, &root, &id.0.to_string()).is_err());
+            assert!(store
+                .get_session(id)
+                .unwrap()
+                .unwrap()
+                .injected_method
+                .is_some());
+            assert_eq!(path.exists(), !ephemeral);
+            assert_eq!(store.session_has_audio(id).unwrap(), !ephemeral);
+            assert!(store.list_held_sessions(1).unwrap().is_empty());
+            drop(store);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn delivered_cleanup_refuses_another_sessions_recording_without_reoffering_insert() {
+        let root = tmp();
+        let mut store = history::HistoryStore::open(&root).unwrap();
+        let id = events::SessionId::new(ulid::Ulid::new());
+        let other = audio::wal::WalWriter::create(&root.join("sessions"), "other")
+            .unwrap()
+            .finalize()
+            .unwrap();
+        store
+            .record_events(&[
+                events::SessionEvent::AudioPersisted {
+                    id,
+                    wal_path: other.display().to_string(),
+                },
+                events::SessionEvent::Held {
+                    id,
+                    reason: HoldReason::NoTarget,
+                },
+            ])
+            .unwrap();
+        let mut injector = TestInjector::native(Arc::default());
+        let reason =
+            retry_held_insert(&mut store, id, "hello", &mut injector, true, || true).unwrap();
+        assert!(reason.is_some());
+        assert!(other.exists());
+        let row = store.get_session(id).unwrap().unwrap();
+        assert!(row.audio_path.is_some());
+        assert_eq!(row.injected_method, Some(InjectMethod::Native));
+        assert_eq!(row.held_reason, None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

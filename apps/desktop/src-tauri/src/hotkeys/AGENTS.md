@@ -19,6 +19,9 @@ Press/Release edges a native grab produces.
    default push-to-talk.
 3. Registration failure (conflict) must surface in onboarding with a one-tap
    rebind — never silently dead.
+   On Wayland, verify both the socket and a recording binding. A label,
+   launch command, status poll or unmatched release is insufficient.
+   For an opaque Lua binding, wait for a start or toggle command.
 4. macOS global monitoring requires Input Monitoring permission — degrade to
    an explanatory state, not a crash, when missing. Handy's macOS shortcut
    rewrite is the reference for the known OS quirks (ADR-0004).

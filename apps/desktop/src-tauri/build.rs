@@ -92,21 +92,22 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
         &|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("CL.command.") && n.ends_with(".tlog"))
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|n| n.starts_with("cl.command.") && n.ends_with(".tlog"))
         },
         &mut tlogs,
     );
 
     if !tlogs.is_empty() {
         for req in REQUIRED_TARGETS {
-            let needle = format!("{req}.dir");
+            let dir = format!("{req}.dir");
+            let log = format!("{req}.tlog");
             let mut saw_cmd = false;
             for tlog in &tlogs {
-                let path_lower = tlog.to_string_lossy().to_ascii_lowercase();
-                if path_lower.contains("/debug/") || path_lower.contains("\\debug\\") {
-                    continue;
-                }
-                if !path_lower.contains(&needle) {
+                let mut parts = tlog.strip_prefix(wdir).unwrap_or(tlog).iter();
+                if parts.clone().any(|p| p.eq_ignore_ascii_case("debug"))
+                    || !parts.any(|p| p.eq_ignore_ascii_case(&dir) || p.eq_ignore_ascii_case(&log))
+                {
                     continue;
                 }
                 let Ok(bytes) = fs::read(tlog) else {
@@ -129,41 +130,64 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
             }
             if !saw_cmd {
                 return Err(format!(
-                    "Issue #59 guard: missing Release CL.command tlog entries for '{req}' under {}",
-                    wdir.display()
+                    "Issue #59 guard: missing Release CL.command tlog entries for '{req}' under {} (found {:?})",
+                    wdir.display(),
+                    tlogs.iter().filter_map(|p| p.strip_prefix(wdir).ok()).take(8).collect::<Vec<_>>()
                 ));
             }
         }
-        return Ok(true);
     }
 
+    // Old Visual Studio logs can survive a generator switch. They must
+    // never authorize a current Ninja build whose object rules fail.
     let ninja = wdir.join("build.ninja");
     if ninja.is_file() {
-        let Ok(bytes) = fs::read(&ninja) else {
-            return Ok(false);
-        };
+        let bytes = fs::read(&ninja)
+            .map_err(|err| format!("Issue #59 guard: cannot read {}: {err}", ninja.display()))?;
         let text = decode_tlog_or_utf8(&bytes);
         for req in REQUIRED_TARGETS {
             let marker = format!("{req}.dir");
-            let mut saw_flags = false;
-            let mut in_target = false;
-            for line in text.lines() {
-                if line.starts_with("build ") {
-                    in_target = line.contains(&marker);
-                } else if in_target && line.trim_start().starts_with("FLAGS =") {
-                    saw_flags = true;
-                    if !has_effective_o2_or_ox(line) {
-                        return Err(format!(
-                            "Issue #59 guard: {} target '{req}' lacks /O2|-O2: {}",
-                            ninja.display(),
-                            line.trim()
-                        ));
+            let mut objects = 0;
+            let mut lines = text.lines().peekable();
+            while let Some(line) = lines.next() {
+                // Only the output matters. A library link lists objects as inputs.
+                let Some((output, _)) = line
+                    .strip_prefix("build ")
+                    .and_then(|s| s.split_once(".obj:"))
+                else {
+                    continue;
+                };
+                if !output.split(['/', '\\']).any(|part| part == marker) {
+                    continue;
+                }
+                objects += 1;
+                let mut flags = None;
+                while let Some(binding) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
+                    if let Some(value) = binding.trim_start().strip_prefix("FLAGS =") {
+                        // An unexpanded variable or continued Ninja line could
+                        // hide a later /Od. Only literal flags are proof.
+                        if value.contains('$') {
+                            return Err(format!(
+                                "Issue #59 guard: unresolved FLAGS for {output}.obj"
+                            ));
+                        }
+                        if flags.replace(value).is_some() {
+                            return Err(format!(
+                                "Issue #59 guard: duplicate FLAGS for {output}.obj"
+                            ));
+                        }
                     }
                 }
+                if !flags.is_some_and(has_effective_o2_or_ox) {
+                    return Err(format!(
+                        "Issue #59 guard: {} missing or unoptimized FLAGS for {output}.obj: {flags:?}",
+                        ninja.display()
+                    ));
+                }
             }
-            if !saw_flags {
+            if objects == 0 {
                 return Err(format!(
-                    "Issue #59 guard: {} had no FLAGS lines for '{req}'",
+                    "Issue #59 guard: {} had no compiled objects for '{req}'",
                     ninja.display()
                 ));
             }
@@ -171,7 +195,7 @@ fn inspect_whisper_out_build(wdir: &Path) -> Result<bool, String> {
         return Ok(true);
     }
 
-    Ok(false)
+    Ok(!tlogs.is_empty())
 }
 
 fn verify_windows_msvc_whisper_release(
@@ -194,8 +218,18 @@ fn verify_windows_msvc_whisper_release(
         if let Ok(entries) = fs::read_dir(build_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with("whisper-rs-sys-") {
-                    let out_build = entry.path().join("out").join("build");
+                // Cargo 1.100+ separates the package name and unit ID.
+                let mut units = Vec::new();
+                if name == "whisper-rs-sys" {
+                    let children = fs::read_dir(entry.path()).map_err(|err| {
+                        format!("Issue #59 guard: cannot read Whisper units: {err}")
+                    })?;
+                    units.extend(children.flatten().map(|unit| unit.path()));
+                } else if name.to_string_lossy().starts_with("whisper-rs-sys-") {
+                    units.push(entry.path());
+                }
+                for unit in units {
+                    let out_build = unit.join("out").join("build");
                     if out_build.is_dir() && inspect_whisper_out_build(&out_build)? {
                         verified_artifact = true;
                     }
@@ -258,10 +292,12 @@ fn enforce_issue_59_guard() {
     let cmake_cxx_flags_release = env::var("CMAKE_CXX_FLAGS_RELEASE").ok();
     let cl_env = env::var("CL").ok();
 
-    // OUT_DIR is `<target>/<profile>/build/kaydence-<hash>/out`; grandparent is `<target>/<profile>/build`.
-    let cargo_build_dir = env::var_os("OUT_DIR")
-        .map(PathBuf::from)
-        .and_then(|out| out.parent().and_then(Path::parent).map(Path::to_path_buf));
+    // Both build/kaydence-HASH/out and build/kaydence/UNIT/out occur.
+    let out_dir = env::var_os("OUT_DIR").map(PathBuf::from);
+    let cargo_build_dir = out_dir.as_deref().and_then(|out| {
+        out.ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+    });
 
     let cfg = WindowsWhisperEnv {
         target_os: &target_os,
@@ -275,12 +311,40 @@ fn enforce_issue_59_guard() {
         cl_env: cl_env.as_deref(),
     };
 
-    if let Err(reason) = verify_windows_msvc_whisper_release(&cfg, cargo_build_dir.as_deref()) {
+    if let Err(reason) = verify_windows_msvc_whisper_release(&cfg, cargo_build_dir) {
         panic!("{reason}");
     }
 }
 
+/// Metal uses Objective-C availability checks for newer features. In an
+/// optimized deployment-target build, Rust LTO can drop the weak definition
+/// from std. Let the system linker resolve it from the active Apple toolchain.
+fn link_apple_availability_runtime() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+        || env::var_os("CARGO_FEATURE_ASR_WHISPER_METAL").is_none()
+    {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    let library = std::process::Command::new("/usr/bin/xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "clang",
+            "--print-file-name=libclang_rt.osx.a",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|name| PathBuf::from(name.trim()))
+        .filter(|file| file.is_absolute() && file.is_file())
+        .unwrap_or_else(|| panic!("Metal builds require the active macOS SDK's libclang_rt.osx.a"));
+    println!("cargo:rustc-link-arg={}", library.display());
+}
+
 fn main() {
     enforce_issue_59_guard();
+    link_apple_availability_runtime();
     tauri_build::build();
 }

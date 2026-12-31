@@ -63,6 +63,7 @@ Every feature carries an ID (referenced in PRs) and an evidence tag pointing at
 | ID | Requirement | Acceptance criteria | Evidence |
 |---|---|---|---|
 | P1-1 | Streaming partial text | Partials render in HUD ≤300 ms behind speech; final replaces partials atomically | CA §Aqua |
+| P1-1a | Listening views | Live drafts start off. Offer Words, Phrases, Focus, Split and Compact. Split compares consecutive drafts and both lines can change. Compact disables the preview. Never type or persist drafts. Support reduced motion and local rehearsal. | Owner approval, 2026-12-12. P1-1, ADR-0028. |
 | P1-2 | Custom dictionary + import | Add terms w/ optional pronunciation hints; import Wispr Flow & Glaido dictionary exports; terms boost ASR + cleanup | CA §Praise-4, §Glaido |
 | P1-3 | Auto-learning corrections | When user edits injected text within 30 s, offer to learn the correction into the dictionary (explicit confirm, never silent) | CA §Willow style-memory |
 | P1-4 | Per-app profiles | Detect frontmost app; apply tone/format/cleanup-level/custom prompt per app (e.g., Slack casual, Gmail formal, Cursor code-aware) | CA §Wispr, §VoiceInk Power Mode |

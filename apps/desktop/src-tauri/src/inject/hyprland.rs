@@ -96,26 +96,68 @@ pub fn parse_active_window(json: &str) -> Option<ActiveWindow> {
     })
 }
 
-/// True when any compositor bind mentions `needle` (e.g. `kaydence`), matched
-/// case-insensitively. Parses Hyprland's `j/binds` reply; used to show an honest
-/// "hotkey bound in your compositor" state instead of assuming an X11 grab works
-/// on Wayland. Two shapes exist: hyprlang `exec` binds carry the command in
-/// `arg`; Lua-configured binds (Hyprland ≥ 0.55, Omarchy 4) report
-/// `dispatcher: "__lua"` with an opaque function id in `arg`, so only their
-/// `description` carries intent.
-pub fn binds_mention(json: &str, needle: &str) -> bool {
-    let Ok(serde_json::Value::Array(binds)) = serde_json::from_str::<serde_json::Value>(json)
-    else {
-        return false;
-    };
-    let needle = needle.to_lowercase();
-    binds.iter().any(|bind| {
-        ["arg", "description"].iter().any(|field| {
-            bind.get(*field)
-                .and_then(|v| v.as_str())
-                .is_some_and(|text| text.to_lowercase().contains(&needle))
-        })
-    })
+/// Only a directly executable toggle or a complete press/release pair
+/// provides observable recording intent. A description cannot prove what
+/// a Lua closure runs. Leave that case to the real control channel.
+pub fn recording_binding(json: &str, name: &str) -> Option<bool> {
+    let parsed = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let binds = parsed.as_array()?;
+    let ctl = format!("{name}-ctl");
+    let mut opaque = false;
+    let mut edges = std::collections::BTreeMap::new();
+    for bind in binds {
+        let text = |k: &str| bind.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+        let dispatcher = text("dispatcher");
+        if dispatcher == "__lua" {
+            opaque |= text("description")
+                .trim_start()
+                .get(..name.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name));
+            continue;
+        }
+        if !matches!(dispatcher, "exec" | "execr") || text("arg").contains(['\r', '\n']) {
+            continue;
+        }
+        let mut parts = text("arg").split_ascii_whitespace();
+        let (Some(program), Some("record"), Some(verb), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let exe = program.rsplit('/').next().unwrap_or_default();
+        if !(exe == name || exe == ctl)
+            || !(program == exe || program.starts_with('/'))
+            || !program
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-/._".contains(&b))
+        {
+            continue;
+        }
+        let key = text("key");
+        let number = |k: &str| bind.get(k).map_or(Some(0), |v| v.as_u64());
+        let (Some(code), Some(mask)) = (number("keycode"), number("modmask")) else {
+            continue;
+        };
+        if key.is_empty() && code == 0 {
+            continue;
+        }
+        let Some(release) = bind.get("release").map_or(Some(false), |v| v.as_bool()) else {
+            continue;
+        };
+        let flags = edges
+            .entry((key, code, mask, text("submap")))
+            .or_insert(0u8);
+        match (verb, release) {
+            ("toggle", false) => return Some(true),
+            ("start", false) => *flags |= 1,
+            ("stop", true) => *flags |= 2,
+            _ => {}
+        }
+        if *flags == 3 {
+            return Some(true);
+        }
+    }
+    (!opaque).then_some(false)
 }
 
 /// Resolve the request-socket path from the session environment. Pure over its
@@ -285,25 +327,44 @@ mod tests {
     }
 
     #[test]
-    fn binds_check_finds_a_hyprlang_exec_bind() {
-        let binds = r#"[
-            {"modmask":0,"key":"F9","dispatcher":"exec","arg":"voxtype record start"},
-            {"modmask":64,"key":"D","dispatcher":"exec","arg":"kaydence record start"}
-        ]"#;
-        assert!(binds_mention(binds, "kaydence record"));
-        assert!(!binds_mention(binds, "whisper-ahead"));
-        assert!(!binds_mention("not json", "kaydence record"));
+    fn only_prove_a_toggle_or_a_complete_pair_on_the_same_binding() {
+        let check = |source: &str| recording_binding(source, "kaydence");
+        let pair = r#"[{"key":"F10","dispatcher":"exec","arg":"kaydence-ctl record start"},
+            {"key":"F10","dispatcher":"exec","release":true,"arg":"/usr/bin/kaydence-ctl record stop"}]"#;
+        assert_eq!(check(pair), Some(true));
+        assert_eq!(check(&pair.replacen("F10", "F8", 1)), Some(false));
+        assert_eq!(check(&pair.replace("true", "false")), Some(false));
+        for other in [r#""modmask":32"#, r#""submap":"code""#, r#""keycode":8"#] {
+            assert_eq!(
+                check(&pair.replacen('{', &format!("{{{other},"), 1)),
+                Some(false)
+            );
+        }
+        let toggle = r#"[{"key":"F9","dispatcher":"exec","arg":"kaydence record toggle"}]"#;
+        assert_eq!(check(toggle), Some(true));
+        for arg in [
+            "kaydence",
+            "kaydence-ctl record status",
+            "kaydence record start",
+            "not-kaydence record toggle",
+            "echo kaydence record toggle",
+            "kaydence record toggle extra",
+        ] {
+            assert_eq!(
+                check(&toggle.replace("kaydence record toggle", arg)),
+                Some(false)
+            );
+        }
     }
 
     #[test]
-    fn binds_check_finds_a_lua_bind_by_description() {
-        // Hyprland 0.56 Lua binds: the command is hidden behind a function id.
-        let binds = r#"[
-            {"key":"F9","dispatcher":"__lua","arg":"270","description":"Start dictation (push-to-talk)"},
-            {"key":"F10","dispatcher":"__lua","arg":"301","description":"Kaydence: start dictation"}
-        ]"#;
-        assert!(binds_mention(binds, "kaydence"));
-        let voxtype_only = r#"[{"key":"F9","dispatcher":"__lua","arg":"270","description":"Start dictation (push-to-talk)"}]"#;
-        assert!(!binds_mention(voxtype_only, "kaydence"));
+    fn hidden_or_malformed_binding_information_is_not_proof() {
+        let lua = r#"[{"key":"F10","dispatcher":"__lua","arg":"301","description":"Kaydence: start dictation"}]"#;
+        assert_eq!(recording_binding(lua, "kaydence"), None);
+        assert_eq!(
+            recording_binding(&lua.replace("Kaydence", "Other"), "kaydence"),
+            Some(false)
+        );
+        assert_eq!(recording_binding("not json", "kaydence"), None);
     }
 }

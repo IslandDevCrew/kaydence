@@ -76,7 +76,11 @@ Linux — portable bash 3.2 [macOS default: no `declare -A`, no `mapfile`] or pa
   navigates the real WebView through Windows UI Automation, captures exact
   900x600 client images plus native-window provenance frames, exports the UIA
   tree, and fails closed on non-interactive, blank, uniform, or wrong-sized
-  output. This proves rendering/navigation only; it never marks microphone,
+  output. The MTA client checks the exact title and process, then queries
+  only this window and its WebView2 child providers. Accessibility is
+  requested for the child process only. On the clean
+  hosted runner, a failed check can preserve the app's own UIA tree as a
+  diagnostic. This proves rendering/navigation only; it never marks microphone,
   hotkey, injection, secure-field, ASR, or first-dictation readiness.
 - `windows-arm64-build.ps1` — Windows PowerShell 5.1+/PowerShell 7 entry point
   for native ARM64 release builds. It validates the official VS Build Tools

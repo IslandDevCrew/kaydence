@@ -20,6 +20,8 @@ use std::{
 pub const HISTORY_DB_FILE: &str = "history.sqlite3";
 pub const SCHEMA_VERSION: i64 = 1;
 pub const EXPORTS_DIR: &str = "exports";
+#[cfg(desktop)]
+const RETRY_PENDING: &str = "Delivery unconfirmed. Check the destination before reusing this text.";
 /// Hard 24-hour audio retention ceiling for uninjected (`Held` / `Failed`) WAL files (D9).
 pub const MAX_HELD_AUDIO_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -33,11 +35,40 @@ pub enum HistoryError {
     Json(#[from] serde_json::Error),
     #[error("history clock moved before unix epoch")]
     Clock,
+    #[error("cannot verify ownership of delivered audio")]
+    UnsafeDeliveryAudio,
 }
 
 pub struct HistoryStore {
     conn: Connection,
     path: Option<PathBuf>,
+}
+
+/// Only one GUI may recover recordings or arm a microphone for a data root.
+/// A separate, empty SQLite file uses the same cross-process locking as the
+/// history store without blocking its readers or leaving a stale PID on crash.
+#[cfg(desktop)]
+pub(crate) struct DesktopOwner {
+    _lock: std::sync::Mutex<Connection>,
+}
+
+#[cfg(desktop)]
+impl DesktopOwner {
+    pub(crate) fn acquire(root: &Path) -> Result<Self, HistoryError> {
+        crate::privacy_fs::ensure_private_app_data_root(root)?;
+        let path = root.canonicalize()?.join(".desktop-owner.sqlite3");
+        crate::privacy_fs::harden_existing_private_file(&path)?;
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        conn.execute_batch("BEGIN EXCLUSIVE")?;
+        crate::privacy_fs::harden_existing_private_file(&path)?;
+        Ok(Self {
+            _lock: std::sync::Mutex::new(conn),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -184,7 +215,8 @@ impl HistoryStore {
             });
         };
 
-        let audio_removed = remove_safe_session_audio(audio_path.as_deref(), app_data_dir)?;
+        let audio_removed =
+            remove_safe_session_audio(session_id, audio_path.as_deref(), app_data_dir)?;
         let exports_removed = remove_session_exports(session_id, app_data_dir)?;
         let deleted = self.delete_session_by_string(session_id)?;
 
@@ -246,7 +278,12 @@ impl HistoryStore {
         let Some(audio_path) = self.audio_path_for_session(&session_id_string(session_id))? else {
             return Ok(None);
         };
-        let Some(audio_path) = safe_session_audio_path(audio_path.as_deref(), app_data_dir)? else {
+        let Some(audio_path) = safe_session_audio_path(
+            &session_id_string(session_id),
+            audio_path.as_deref(),
+            app_data_dir,
+        )?
+        else {
             return Ok(None);
         };
         if audio_path
@@ -279,6 +316,9 @@ impl HistoryStore {
         })
     }
 
+    /// Age both transcripts and audio by immutable Unix creation time. Started.at_ms
+    /// is relative to process launch. Using it as an epoch deletes new sessions,
+    /// including legacy rows. Edits must not reset the retention clock.
     pub fn sweep_retention(
         &mut self,
         retention_days: u16,
@@ -311,7 +351,7 @@ impl HistoryStore {
             "SELECT session_id, audio_path
                FROM sessions
               WHERE audio_path IS NOT NULL
-                AND COALESCE(started_ms, updated_ms, created_ms, 0) < ?1
+                AND created_ms < ?1
            ORDER BY session_id ASC",
         )?;
         let rows = stmt
@@ -325,7 +365,7 @@ impl HistoryStore {
 
         let mut removed = 0usize;
         for row in rows {
-            if remove_safe_session_audio(row.audio_path.as_deref(), app_data_dir)? {
+            if remove_safe_session_audio(&row.id, row.audio_path.as_deref(), app_data_dir)? {
                 removed += 1;
             }
             self.conn.execute(
@@ -337,6 +377,50 @@ impl HistoryStore {
         Ok(removed)
     }
 
+    /// Retrying a Held insertion has only the database path. Never trust it
+    /// to identify a deletion target, even another session in the same folder.
+    pub(crate) fn remove_delivered_audio(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<(), HistoryError> {
+        let Some(stored) = self
+            .audio_path_for_session(&session_id_string(session_id))?
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let root = self
+            .path()
+            .and_then(Path::parent)
+            .ok_or(HistoryError::UnsafeDeliveryAudio)?;
+        let sessions = root.join("sessions");
+        let expected = sessions.join(format!("{}.wav", session_id.0));
+        if Path::new(&stored) != expected {
+            return Err(HistoryError::UnsafeDeliveryAudio);
+        }
+        match fs::symlink_metadata(&sessions) {
+            Ok(meta) if !meta.is_dir() => return Err(HistoryError::UnsafeDeliveryAudio),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return self.clear_session_audio_path(session_id);
+            }
+            Err(err) => return Err(err.into()),
+            _ => {}
+        }
+        if fs::canonicalize(&sessions)? != fs::canonicalize(root)?.join("sessions") {
+            return Err(HistoryError::UnsafeDeliveryAudio);
+        }
+        // A missing WAL is already clean. Any other failure keeps the path
+        // so the regular retention sweep can still find the recording.
+        if !crate::privacy_fs::zeroize_and_remove_file(&expected)? {
+            match fs::symlink_metadata(&expected) {
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+                Ok(_) => return Err(HistoryError::UnsafeDeliveryAudio),
+            }
+        }
+        self.clear_session_audio_path(session_id)
+    }
+
     /// Clear `audio_path` on a session after ephemeral WAL zeroize+unlink.
     pub fn clear_session_audio_path(&mut self, session_id: SessionId) -> Result<(), HistoryError> {
         self.conn.execute(
@@ -346,11 +430,84 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Commit the retry claim *before* asking another application to insert.
+    /// A second process, double click or restart must never repeat an
+    /// ambiguous side effect. The transcript remains readable in History.
+    #[cfg(desktop)]
+    pub(crate) fn claim_held_retry(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<HoldReason>, HistoryError> {
+        let Some(reason @ (HoldReason::FocusChanged | HoldReason::NoTarget)) = self
+            .get_session(id)?
+            .and_then(|session| session.held_reason)
+        else {
+            return Ok(None);
+        };
+        let claimed = self.conn.execute(
+            "UPDATE sessions SET held_reason_json = NULL, failed_stage_json = ?3,
+                 failed_error = ?4, updated_ms = ?5
+             WHERE session_id = ?1 AND held_reason_json = ?2
+               AND injected_method_json IS NULL AND failed_stage_json IS NULL",
+            params![
+                session_id_string(id),
+                serde_json::to_string(&reason)?,
+                serde_json::to_string(&Stage::Inject)?,
+                RETRY_PENDING,
+                now_ms()?
+            ],
+        )?;
+        Ok((claimed == 1).then_some(reason))
+    }
+
+    /// A definite refusal had no side effect. Return the same card to Held.
+    #[cfg(desktop)]
+    pub(crate) fn restore_held_retry(
+        &self,
+        id: SessionId,
+        reason: HoldReason,
+    ) -> Result<bool, HistoryError> {
+        let restored = self.conn.execute(
+            "UPDATE sessions SET held_reason_json = ?2, failed_stage_json = NULL,
+                 failed_error = NULL, updated_ms = ?3
+             WHERE session_id = ?1 AND failed_error = ?4 AND injected_method_json IS NULL",
+            params![
+                session_id_string(id),
+                serde_json::to_string(&reason)?,
+                now_ms()?,
+                RETRY_PENDING
+            ],
+        )?;
+        Ok(restored == 1)
+    }
+
+    /// If appending the Injected event failed after OS delivery, preserve
+    /// the confirmed result in the summary when the database permits it.
+    #[cfg(desktop)]
+    pub(crate) fn confirm_held_retry(
+        &self,
+        id: SessionId,
+        method: InjectMethod,
+    ) -> Result<(), HistoryError> {
+        self.conn.execute(
+            "UPDATE sessions SET injected_method_json = ?2, failed_stage_json = NULL,
+                 failed_error = NULL, updated_ms = ?3
+             WHERE session_id = ?1 AND failed_error = ?4 AND injected_method_json IS NULL",
+            params![
+                session_id_string(id),
+                serde_json::to_string(&method)?,
+                now_ms()?,
+                RETRY_PENDING
+            ],
+        )?;
+        Ok(())
+    }
+
     /// List recent `Held` sessions that have not yet been recovered/injected.
     pub fn list_held_sessions(&self, limit: usize) -> Result<Vec<HistorySession>, HistoryError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id,
-                    s.started_ms,
+                    CASE WHEN s.started_ms IS NOT NULL THEN s.created_ms END AS started_ms,
                     s.target_app_id,
                     s.target_app_name,
                     s.audio_path,
@@ -366,6 +523,7 @@ impl HistoryStore {
           LEFT JOIN session_events e ON e.session_id = s.session_id
               WHERE s.held_reason_json IS NOT NULL
                 AND s.injected_method_json IS NULL
+                AND s.failed_stage_json IS NULL
            GROUP BY s.session_id
            ORDER BY s.updated_ms DESC, s.session_id DESC
               LIMIT ?1",
@@ -385,7 +543,8 @@ impl HistoryStore {
         let mut sessions_deleted = 0usize;
 
         for session in expired {
-            if remove_safe_session_audio(session.audio_path.as_deref(), app_data_dir)? {
+            if remove_safe_session_audio(&session.id, session.audio_path.as_deref(), app_data_dir)?
+            {
                 audio_files_removed += 1;
             }
             export_files_removed += remove_session_exports(&session.id, app_data_dir)?;
@@ -419,11 +578,21 @@ impl HistoryStore {
             return Ok(false);
         }
 
+        let audio = SessionEvent::AudioPersisted {
+            id: session_id,
+            wal_path: wal_path.display().to_string(),
+        };
+        if self
+            .get_session(session_id)?
+            .is_some_and(|row| row.injected_method.is_some())
+        {
+            // A retained recording can outlive a failed AudioPersisted write.
+            // Restoring its link must never reclassify a sent session as failed.
+            self.record_event(&audio)?;
+            return Ok(true);
+        }
         self.record_events(&[
-            SessionEvent::AudioPersisted {
-                id: session_id,
-                wal_path: wal_path.display().to_string(),
-            },
+            audio,
             SessionEvent::Failed {
                 id: session_id,
                 stage: Stage::Capture,
@@ -450,7 +619,7 @@ impl HistoryStore {
             .conn
             .query_row(
                 "SELECT s.session_id,
-                        s.started_ms,
+                        CASE WHEN s.started_ms IS NOT NULL THEN s.created_ms END AS started_ms,
                         s.target_app_id,
                         s.target_app_name,
                         s.audio_path,
@@ -476,7 +645,7 @@ impl HistoryStore {
     pub fn list_recent(&self, limit: usize) -> Result<Vec<HistorySession>, HistoryError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.session_id,
-                    s.started_ms,
+                    CASE WHEN s.started_ms IS NOT NULL THEN s.created_ms END AS started_ms,
                     s.target_app_id,
                     s.target_app_name,
                     s.audio_path,
@@ -547,7 +716,7 @@ impl HistoryStore {
         let mut stmt = self.conn.prepare(
             "SELECT session_id, audio_path
                FROM sessions
-              WHERE COALESCE(started_ms, updated_ms, created_ms, 0) < ?1
+              WHERE created_ms < ?1
            ORDER BY session_id ASC",
         )?;
         let rows = stmt.query_map(params![sqlite_ms(cutoff_ms)], |row| {
@@ -728,11 +897,7 @@ fn apply_event_to_summary(
     now_ms: i64,
 ) -> Result<(), HistoryError> {
     match event {
-        SessionEvent::Started {
-            id,
-            target_app,
-            at_ms,
-        } => {
+        SessionEvent::Started { id, target_app, .. } => {
             conn.execute(
                 "UPDATE sessions
                     SET started_ms = ?2,
@@ -742,7 +907,7 @@ fn apply_event_to_summary(
                   WHERE session_id = ?1",
                 params![
                     session_id_string(*id),
-                    sqlite_ms(*at_ms),
+                    now_ms,
                     target_app.id,
                     target_app.name,
                     now_ms
@@ -883,16 +1048,18 @@ fn session_id_string(id: SessionId) -> String {
 }
 
 fn remove_safe_session_audio(
+    session_id: &str,
     audio_path: Option<&str>,
     app_data_dir: &Path,
 ) -> Result<bool, HistoryError> {
-    let Some(audio_path) = safe_session_audio_path(audio_path, app_data_dir)? else {
+    let Some(audio_path) = safe_session_audio_path(session_id, audio_path, app_data_dir)? else {
         return Ok(false);
     };
     Ok(crate::privacy_fs::zeroize_and_remove_file(&audio_path)?)
 }
 
 fn safe_session_audio_path(
+    session_id: &str,
     audio_path: Option<&str>,
     app_data_dir: &Path,
 ) -> Result<Option<PathBuf>, HistoryError> {
@@ -910,12 +1077,13 @@ fn safe_session_audio_path(
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    if !sessions_dir.starts_with(&app_data_dir) {
+    if sessions_dir != app_data_dir.join("sessions") || ulid::Ulid::from_string(session_id).is_err()
+    {
         return Ok(None);
     }
 
     let audio_path = fs::canonicalize(audio_path)?;
-    if !audio_path.starts_with(&sessions_dir) || !audio_path.is_file() {
+    if audio_path != sessions_dir.join(format!("{session_id}.wav")) || !audio_path.is_file() {
         return Ok(None);
     }
     Ok(Some(audio_path))
@@ -966,7 +1134,16 @@ fn remove_owned_dir_files_matching(
     let mut removed = 0usize;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if crate::privacy_fs::is_privacy_marker_file(&path) {
+        // This empty marker may be older than the protected WAV it excludes.
+        // Only the audio cleanup path can remove it after confirming erasure,
+        // even if a sweep or a full purge crashes partway through the directory.
+        let recovery_exclusion = child == "sessions"
+            && path.extension().and_then(|e| e.to_str()) == Some("erase-audio")
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| ulid::Ulid::from_string(s).is_ok());
+        if recovery_exclusion || crate::privacy_fs::is_privacy_marker_file(&path) {
             continue;
         }
         if should_remove(&path)? && remove_owned_file(&path)? {
@@ -1171,7 +1348,7 @@ mod tests {
         store.record_events(&events).unwrap();
 
         let session = store.get_session(id).unwrap().unwrap();
-        assert_eq!(session.started_ms, Some(10));
+        assert!(session.started_ms.is_some_and(|ms| ms > 1_000_000_000_000));
         assert_eq!(session.target_app, Some(app()));
         assert_eq!(session.audio_path.as_deref(), Some("/tmp/session.wav"));
         assert_eq!(session.raw_text.as_deref(), Some("um hello captain"));
@@ -1631,6 +1808,30 @@ mod tests {
     }
 
     #[test]
+    fn expired_record_cannot_remove_another_sessions_current_audio() {
+        let dir = temp_app_data("retention-owner");
+        let mut store = HistoryStore::open(&dir).unwrap();
+        let other = dir.join("sessions").join(format!("{}.wav", sid(58).0));
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, b"still needed").unwrap();
+        store
+            .record_event(&SessionEvent::AudioPersisted {
+                id: sid(56),
+                wal_path: other.display().to_string(),
+            })
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET created_ms=1000", [])
+            .unwrap();
+        let sweep = store.sweep_retention_before(2_000, &dir).unwrap();
+        assert_eq!(sweep.sessions_deleted, 1);
+        assert_eq!(fs::read(other).unwrap(), b"still needed");
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn retention_sweep_removes_only_expired_sessions_and_exports() {
         let old_id = sid(56);
         let fresh_id = sid(57);
@@ -1816,5 +2017,76 @@ mod tests {
         assert!(store.get_session(id).unwrap().is_none());
 
         let _ = fs::remove_dir_all(&app_data);
+    }
+    #[test]
+    fn fresh_held_audio_survives_sweep_with_process_relative_start() {
+        let id = sid(802);
+        let root = temp_app_data("held-clocks");
+        let dir = root.join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join(format!("{}.wav", id.0));
+        fs::write(&audio, b"fixture").unwrap();
+        let mut store = HistoryStore::open(&root).unwrap();
+        store
+            .record_events(&[
+                SessionEvent::Started {
+                    id,
+                    target_app: app(),
+                    at_ms: 5000,
+                },
+                SessionEvent::AudioPersisted {
+                    id,
+                    wal_path: audio.display().to_string(),
+                },
+                SessionEvent::RawFinal {
+                    id,
+                    text: "held".to_string(),
+                },
+                SessionEvent::Held {
+                    id,
+                    reason: HoldReason::FocusChanged,
+                },
+            ])
+            .unwrap();
+        // Simulate a legacy row with an elapsed start timestamp.
+        store
+            .conn
+            .execute("UPDATE sessions SET started_ms = 5000", [])
+            .unwrap();
+        let sweep = store.sweep_retention(30, &root).unwrap();
+        assert_eq!(sweep.sessions_deleted, 0);
+        assert!(audio.exists());
+        let created: i64 = store
+            .conn
+            .query_row("SELECT created_ms FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            store.list_held_sessions(1).unwrap()[0].started_ms,
+            Some(created as u64)
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET created_ms = ?1",
+                [created - 86_400_001],
+            )
+            .unwrap();
+        let sweep = store.sweep_retention(30, &root).unwrap();
+        assert_eq!(sweep.audio_files_removed, 1);
+        assert!(!audio.exists());
+        assert_eq!(
+            store.list_recent(1).unwrap()[0].raw_text.as_deref(),
+            Some("held")
+        );
+        store
+            .conn
+            .execute("UPDATE sessions SET created_ms = 1", [])
+            .unwrap();
+        assert_eq!(
+            store.sweep_retention(30, &root).unwrap().sessions_deleted,
+            1
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(root);
     }
 }

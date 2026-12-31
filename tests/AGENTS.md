@@ -14,7 +14,19 @@ boundaries.
   rejected, live app processes survive terminal handoff, the release bundle is
   staged and ad-hoc signed with `io.kaydence.app`, and Tauri's embedded custom
   protocol is enabled.
-- `inject_matrix.md` — the per-app manual/automated checklist (see inject/).
+- `linux-desktop-smoke.sh` — GitHub-hosted Ubuntu CI only. Under `xvfb-run -a
+  dbus-run-session --`, extract the single built `.deb` into a private temporary
+  tree. The hosted test needs `at-spi2-core` for the private accessibility bus.
+  Check both packaged `record status` clients, file and socket permissions,
+  and duplicate profile refusal before practice or history cleanup. Its
+  `linux-accessibility.c` helper visits five views through the launched app's
+  AT-SPI navigation buttons and checks a unique control or region in each.
+  It never invokes commands, edits text or records the screen. This uses
+  synthetic markers and no recordings. It provides no live desktop, compositor,
+  microphone, injection or ASR evidence.
+- `inject_matrix.md` — manual delivery checks with disposable data and a
+  script-free local receiving page in `delivery.html`. The fixture is never
+  packaged into Kaydence. It does not collect results or grant permissions.
 - `corpus/` — golden audio + expected outputs powering the ≥95% zero-edit
   metric; grow it with every real-world miss (a user-reported transcription
   bug is not fixed until its clip is in the corpus).

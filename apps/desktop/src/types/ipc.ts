@@ -2,6 +2,7 @@ import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { APP_VERSION } from "../version";
+import { findRule } from "../components/lexiconFormState";
 
 export function isTauriRuntime(): boolean {
   return isTauri();
@@ -44,6 +45,7 @@ export interface HeldUtteranceDto {
   targetApp?: string | null;
   createdAtMs?: number | null;
   expiresAtMs?: number | null;
+  transientOnly?: boolean;
 }
 
 export interface LexiconEntryDto {
@@ -63,6 +65,7 @@ export interface SystemDoctorReport {
   fallbackHotkey: string;
   microphoneGranted: boolean;
   accessibilityGranted: boolean;
+  deliveryObserved?: boolean;
   secureInputActive: boolean;
   ephemeralWalEnabled: boolean;
   notes: string[];
@@ -102,6 +105,7 @@ export interface ConductorProposalEvaluation {
   armingDelayMs: number;
   holdDurationMs: number;
   voiceConfirmAllowed: boolean;
+  hadControlCharsStripped?: boolean;
   rationale: string;
 }
 
@@ -141,8 +145,21 @@ export interface FirstRunAsrCandidate {
   min_hw: string;
   state: "ready" | "missing" | "blocked";
   detail: string;
+  download_available: boolean;
+  license_review_required: boolean;
   selected: boolean;
   recommendation: string | null;
+}
+
+export interface ModelPreflight {
+  model_id: string;
+  file: string;
+  available: boolean;
+  download_enabled: boolean;
+  sources: string[];
+  expected_sha256: string | null;
+  license: string;
+  license_review_required: boolean;
 }
 
 export interface AppSnapshot {
@@ -169,6 +186,8 @@ export interface AppSnapshot {
     };
     privacy: {
       history_retention_days: number;
+      ephemeral_wal_enabled: boolean;
+      personal_lexicon_enabled: boolean;
       local_context_enabled: boolean;
       local_ocr_enabled: boolean;
     };
@@ -298,6 +317,8 @@ let previewSnapshotState: AppSnapshot = {
     },
     privacy: {
       history_retention_days: 30,
+      ephemeral_wal_enabled: true,
+      personal_lexicon_enabled: true,
       local_context_enabled: false,
       local_ocr_enabled: false,
     },
@@ -309,23 +330,27 @@ let previewSnapshotState: AppSnapshot = {
           id: "whisper-base-en-q5_1",
           lane: "gpu",
           runtime: "whisper_cpp",
-          size_mb: 59,
+          size_mb: 57,
           min_hw: "Apple Metal / AVX2 CPU",
           state: "ready",
-          detail: "46 ms Metal / 79 ms Mac CPU / 622 ms Win /O2 / 742 ms Linux CPU",
+          detail: "Sample local model",
+          download_available: false,
+          license_review_required: false,
           selected: true,
           recommendation: "Recommended daily local default",
         },
         {
-          id: "parakeet-ctc-int8",
+          id: "onnx-ctc-asr",
           lane: "cpu",
           runtime: "ort_onnx",
           size_mb: 118,
           min_hw: "AVX2 / OpenVINO / DirectML",
-          state: "ready",
-          detail: "Streaming CTC lane within 250 MB resident budget",
+          state: "blocked",
+          detail: "Registry checksum pending",
+          download_available: false,
+          license_review_required: false,
           selected: false,
-          recommendation: "Low-latency CPU streaming lane",
+          recommendation: null,
         },
       ],
       asr_runtime: {
@@ -381,17 +406,7 @@ let previewCapsule: CapsuleStateSnapshot = {
   utteranceId: "utt_01j9preview01",
 };
 
-let previewHeld: HeldUtteranceDto[] = [
-  {
-    id: "held_01j9focus",
-    text: "Run cargo test across the workspace before tagging the release candidate.",
-    rawText: "um run cargo test across the workspace before tagging the release candidate",
-    reason: "focus_changed",
-    targetApp: "Cursor",
-    createdAtMs: Date.now() - 48_000,
-    expiresAtMs: null,
-  },
-];
+let previewHeld: HeldUtteranceDto[] = [];
 
 let previewLexicon: LexiconEntryDto[] = [
   {
@@ -459,32 +474,7 @@ let previewHistory: HistorySession[] = [
   },
 ];
 
-let previewAudit: ConductorAuditEntry[] = [
-  {
-    seq: 1,
-    timestamp: "10:14",
-    proposalId: "prop_read_01",
-    tier: "tier0_read",
-    targetHost: "this-machine",
-    approved: true,
-    summary: "git status --short && cargo test --no-run",
-    canonicalHash: previewTag("git status --short"),
-    prevHash: "genesis_00000000",
-    entryHash: previewTag("entry_1"),
-  },
-  {
-    seq: 2,
-    timestamp: "10:29",
-    proposalId: "prop_dest_02",
-    tier: "tier3_destructive",
-    targetHost: "linux-box",
-    approved: false,
-    summary: "git push --force origin main (cancelled via Esc)",
-    canonicalHash: previewTag("git push --force origin main"),
-    prevHash: previewTag("entry_1"),
-    entryHash: previewTag("entry_2"),
-  },
-];
+let previewAudit: ConductorAuditEntry[] = [];
 
 function classifyPreviewProposal(
   commandSummary: string,
@@ -514,7 +504,7 @@ function classifyPreviewProposal(
       holdDurationMs: 0,
       voiceConfirmAllowed: false,
       rationale:
-        "Hard-refused by Rust policy engine: credential stores, SSH keys, root wipes, and Confirm Gate tampering cannot be approved.",
+        "This example requests protected data or an unsafe change.",
     };
   }
   if (
@@ -534,7 +524,7 @@ function classifyPreviewProposal(
       holdDurationMs: 800,
       voiceConfirmAllowed: false,
       rationale:
-        "Irreversible mutation detected. Requires 500 ms anti-clickjacking arming lock plus continuous 800 ms physical hold.",
+        "This example could overwrite work. Hold the button to practice approval.",
     };
   }
   if (
@@ -554,7 +544,7 @@ function classifyPreviewProposal(
       holdDurationMs: 0,
       voiceConfirmAllowed: false,
       rationale:
-        "External egress or cross-host mutation. Verbatim command is JCS-hashed and requires physical confirm chord after 500 ms arming.",
+        "This example would send information outside this computer.",
     };
   }
   if (
@@ -574,7 +564,7 @@ function classifyPreviewProposal(
       holdDurationMs: 0,
       voiceConfirmAllowed: false,
       rationale:
-        "Read-only workspace inspection inside allowlisted repo jail. Runs quietly via Capsule badge without modal fatigue.",
+        "This example checks workspace status.",
     };
   }
   return {
@@ -588,7 +578,7 @@ function classifyPreviewProposal(
     holdDurationMs: 0,
     voiceConfirmAllowed: false,
     rationale:
-      "Reversible local workspace edit/test. Pre-action git undo snapshot ref recorded automatically before execution.",
+      "This example changes local files.",
   };
 }
 
@@ -598,12 +588,12 @@ export async function fetchAppSnapshot(): Promise<AppSnapshot> {
   return invoke<AppSnapshot>("app_snapshot");
 }
 
-export async function fetchCapsuleState(): Promise<CapsuleStateSnapshot> {
+export async function fetchCapsuleState(): Promise<CapsuleStateSnapshot | null> {
   if (!isTauri()) return structuredClone(previewCapsule);
   try {
     return await invoke<CapsuleStateSnapshot>("get_capsule_state");
   } catch {
-    return structuredClone(previewCapsule);
+    return null;
   }
 }
 
@@ -613,32 +603,22 @@ export async function subscribeSessionState(
   if (!isTauri()) {
     return () => {};
   }
-  try {
-    return await listen<CapsuleStateSnapshot>("kaydence://session-state", (event) => {
-      onUpdate(event.payload);
-    });
-  } catch {
-    return () => {};
-  }
+  return listen<CapsuleStateSnapshot>("kaydence://session-state", event => onUpdate(event.payload));
 }
 
 export async function fetchHeldUtterances(): Promise<HeldUtteranceDto[]> {
   if (!isTauri()) return structuredClone(previewHeld);
-  try {
-    return await invoke<HeldUtteranceDto[]>("list_held_utterances");
-  } catch {
-    return [];
-  }
+  return invoke<HeldUtteranceDto[]>("list_held_utterances");
 }
 
 export async function recoverHeldUtterance(
   id: string,
-  copyToClipboard: boolean,
+  action: "keep" | "copy" | "insert",
 ): Promise<string> {
   if (!isTauri()) {
     const found = previewHeld.find((item) => item.id === id);
     const text = found?.text ?? "";
-    if (!copyToClipboard) {
+    if (action === "insert") {
       previewHeld = previewHeld.filter((item) => item.id !== id);
       previewCapsule = {
         state: "delivered",
@@ -646,31 +626,32 @@ export async function recoverHeldUtterance(
         latencyMs: 38,
         utteranceId: id,
       };
-    } else if (typeof navigator.clipboard?.writeText === "function") {
-      await navigator.clipboard.writeText(text).catch(() => {});
+    } else if (action === "copy") {
+      await navigator.clipboard.writeText(text);
     }
     return text;
   }
-  return invoke<string>("recover_held_utterance", { id, copyToClipboard });
+  return invoke<string>("recover_held_utterance", { id, action, requestedAtMs: Date.now() });
 }
 
 export async function discardHeldUtterance(id: string): Promise<void> {
   if (!isTauri()) {
     previewHeld = previewHeld.filter((item) => item.id !== id);
     if (previewCapsule.utteranceId === id) {
-      previewCapsule = { state: "idle", text: previewCapsule.text };
+      previewCapsule = { state: "idle" };
     }
     return;
   }
   await invoke<void>("discard_held_utterance", { id });
 }
 
-export async function fetchPersonalLexicon(): Promise<LexiconEntryDto[]> {
+export async function fetchPersonalLexicon(strict = false): Promise<LexiconEntryDto[]> {
   if (!isTauri()) return structuredClone(previewLexicon);
   try {
     return await invoke<LexiconEntryDto[]>("list_personal_lexicon");
-  } catch {
-    return structuredClone(previewLexicon);
+  } catch (error) {
+    if (strict) throw error;
+    return [];
   }
 }
 
@@ -680,10 +661,9 @@ export async function upsertPersonalLexicon(
   category: string | null,
 ): Promise<LexiconEntryDto> {
   if (!isTauri()) {
-    const existing = previewLexicon.find(
-      (item) => item.spoken.toLowerCase() === spoken.trim().toLowerCase(),
-    );
+    const existing = findRule(previewLexicon, spoken);
     if (existing) {
+      existing.spoken = spoken.trim();
       existing.replacement = replacement.trim();
       existing.category = category;
       existing.updatedAt = "Just now";
@@ -714,12 +694,12 @@ export async function removePersonalLexicon(id: string): Promise<void> {
   await invoke<void>("delete_personal_lexicon_entry", { id });
 }
 
-export async function fetchSystemDoctorReport(osHint: OsSkin): Promise<SystemDoctorReport> {
+export async function fetchSystemDoctorReport(osHint: OsSkin): Promise<SystemDoctorReport | null> {
   if (isTauri()) {
     try {
       return await invoke<SystemDoctorReport>("get_system_doctor_report");
     } catch {
-      // Fallback below if running against an older daemon snapshot
+      return null;
     }
   }
   if (osHint === "windows") {
@@ -756,7 +736,7 @@ export async function fetchSystemDoctorReport(osHint: OsSkin): Promise<SystemDoc
       notes: [
         "Rootless Wayland zwp_virtual_keyboard_v1 active with K-11 modifier guard.",
         "AT-SPI secure-field refusal holds focus changes safely.",
-        "Waybar JSON status available via kaydence-ctl record status.",
+        "Waybar can show plain text from kaydence-ctl record status.",
       ],
     };
   }
@@ -781,7 +761,7 @@ export async function fetchSystemDoctorReport(osHint: OsSkin): Promise<SystemDoc
 
 export async function openOsPermissionSettings(requirementId: string): Promise<string> {
   if (!isTauri()) {
-    return `Opened OS settings pane for ${requirementId} (auto-polls on focus return).`;
+    return "Open the desktop app to check system permissions.";
   }
   const outcome = await invoke<{ opened: boolean; manual_step: string }>(
     "open_first_run_permission_settings",
@@ -887,8 +867,18 @@ export async function fetchConductorAuditLog(): Promise<ConductorAuditEntry[]> {
   try {
     return await invoke<ConductorAuditEntry[]>("list_conductor_audit_log");
   } catch {
-    return structuredClone(previewAudit);
+    return [];
   }
+}
+
+export type FocusPolicy = AppSnapshot["settings"]["injection"]["unknown_focus_policy"];
+
+export async function updateFocusPolicy(policy: FocusPolicy): Promise<AppSnapshot> {
+  if (!isTauri()) {
+    previewSnapshotState.settings.injection.unknown_focus_policy = policy;
+    return structuredClone(previewSnapshotState);
+  }
+  return invoke<AppSnapshot>("set_unknown_focus_policy", { policy });
 }
 
 export async function updateCleanupDial(dial: CleanupDial): Promise<AppSnapshot> {
@@ -954,14 +944,27 @@ export async function selectLocalAsrModel(modelId: string): Promise<AppSnapshot>
   return invoke<AppSnapshot>("select_asr_model", { modelId });
 }
 
-export async function pickAndInstallModelArtifact(modelId: string): Promise<AppSnapshot | null> {
-  if (!isTauri()) return structuredClone(previewSnapshotState);
+export function modelPreflight(modelId: string): Promise<ModelPreflight> {
+  return invoke<ModelPreflight>("first_run_model_download_preflight", { modelId });
+}
+
+export async function downloadModel(modelId: string): Promise<AppSnapshot> {
+  const result = await invoke<{ snapshot: AppSnapshot }>("first_run_model_download", { modelId });
+  return result.snapshot;
+}
+
+export function recheckModel(): Promise<AppSnapshot> {
+  return invoke<AppSnapshot>("refresh_model_readiness");
+}
+
+export async function pickAndInstallModelArtifact(modelId: string, beforeInstall: () => Promise<boolean>): Promise<AppSnapshot | null> {
+  if (!isTauri()) return null;
   const selected = await openDialog({
     multiple: false,
     directory: false,
     filters: [{ name: "Verified Model Artifact", extensions: ["bin", "onnx", "gguf"] }],
   });
-  if (selected === null || Array.isArray(selected)) return null;
+  if (selected === null || Array.isArray(selected) || !await beforeInstall()) return null;
   return invoke<AppSnapshot>("install_model_artifact", {
     modelId,
     sourcePath: selected,
@@ -1013,4 +1016,17 @@ export async function purgeAllHistory(): Promise<string> {
   }
   const out = await invoke<RawHistoryPurgeOutcome>("purge_history");
   return `Purged ${out.sessions_deleted} sessions and ${out.audio_files_removed} audio files.`;
+}
+
+export async function setLivePreview(enabled: boolean): Promise<boolean> {
+  return isTauri() && invoke<boolean>("set_live_preview", { enabled });
+}
+
+export async function pinListeningView(
+  enabled: boolean,
+  restore: [number, number] | null,
+  review?: boolean,
+): Promise<[number, number]> {
+  if (!isTauri()) return [900, 600];
+  return invoke<[number, number]>("pin_listening_view", { enabled, restore, review });
 }

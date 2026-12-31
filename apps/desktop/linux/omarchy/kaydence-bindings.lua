@@ -10,8 +10,8 @@
 --
 -- Both keys were free in Omarchy 4.0.4's defaults. Omarchy's own voxtype
 -- binding (F9 / SUPER+CTRL+X) is left untouched, so the two can coexist.
--- The descriptions start with "Kaydence:" — the app uses them to confirm the
--- binding exists (Lua binds hide their command from `hyprctl binds`).
+-- Lua hides commands from hyprctl. Use the shortcut once so Kaydence
+-- can confirm that it received the recording command.
 
 if o.cmd_present("kaydence-ctl") then
   -- Hold F10 to dictate; release to finish (same shape as Omarchy's F9 voxtype

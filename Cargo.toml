@@ -14,3 +14,9 @@ rust-version = "1.80"
 strip = true
 lto = true
 codegen-units = 1
+
+# Keep host-side compiler plugins loadable on macOS 27. Stripping these
+# dylibs can produce a misaligned LINKEDIT string pool on older Rust tools.
+# The shipped executables still use the optimized, stripped profile above.
+[profile.release.build-override]
+strip = "none"

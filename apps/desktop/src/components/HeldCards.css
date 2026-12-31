@@ -1,0 +1,176 @@
+/* The in-flow review uses the same trusted WebView as the listening strip. */
+.hr-review {
+  display: flex;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: auto;
+  container-type: inline-size;
+  padding: clamp(12px, 3vw, 34px);
+  background: var(--bg-elev);
+  overflow-wrap: anywhere;
+}
+.hr-card {
+  align-self: flex-start;
+  margin: auto;
+  width: min(100%, 538px);
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-float);
+}
+.hr-bar, .hr-target, .hr-actions, .hr-page { display: flex; align-items: center; gap: var(--space-2); }
+.hr-bar {
+  font-size: var(--text-md);
+  letter-spacing: -.015em;
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--line);
+}
+.hr-bar strong { flex: 1; }
+.hr-mark { width: 28px; height: 28px; flex: none; }
+.hr-page { font: var(--text-xs) var(--font-mono); gap: 0; }
+.hr-bar button, .hr-actions .hr-discard {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-ctrl);
+  color: var(--ink);
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 var(--space-2);
+}
+.hr-bar button { font: 400 var(--text-xl)/1 var(--font-ui); }
+.hr-bar button:hover:not(:disabled), .hr-actions .hr-discard:hover {
+  background: var(--surface-soft);
+  border-color: var(--line-control);
+}
+.hr-body { padding: var(--space-5) var(--space-6); }
+.hr-body p { margin: 0; }
+.hr-title {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto 1fr;
+  gap: var(--space-2) var(--space-3);
+}
+.hr-windows { width: 33px; height: 32px; color: var(--held-ink); }
+.hr-title h2 {
+  font: 680 var(--text-2xl)/1.18 var(--font-display);
+  letter-spacing: -.035em;
+  margin: 0;
+}
+.hr-title h2:focus { outline: none; }
+.hr-title p { grid-column: 1/-1; color: var(--muted); }
+.hr-target {
+  margin-top: var(--space-4);
+  font-weight: 600;
+  font-size: var(--text-base);
+}
+.hr-target svg { flex: none; width: 17px; height: 19px; }
+.hr-text {
+  margin: var(--space-3) 0 var(--space-4);
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+  font: 560 var(--text-xl)/1.38 var(--font-display);
+  letter-spacing: -.02em;
+  max-height: clamp(4.3em, 26vh, 14em);
+  overflow: auto;
+  padding-inline-end: var(--space-1);
+}
+.hr-body .hr-countdown { padding-block: var(--space-6); font-size: var(--text-lg); font-variant-numeric: tabular-nums; }
+.hr-body .hr-hint, .hr-body .hr-warning { color: var(--muted); font-size: var(--text-sm); margin-top: var(--space-1); }
+.hr-body .hr-warning, .hr-actions .hr-delete { color: var(--danger-ink); font-weight: 600; }
+.hr-actions {
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--line);
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.hr-actions button {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  padding-inline: var(--space-3);
+  white-space: normal;
+  min-height: 36px;
+}
+.hr-actions .hr-discard { margin-inline-start: auto; color: var(--muted); }
+.hr-actions .hr-copy svg { flex: none; }
+.hr-actions[data-confirm=true] { justify-content: space-between; }
+.hr-actions .hr-delete { border-color: currentColor; }
+.hr-actions .hr-discard:hover { color: var(--danger-ink); }
+
+/* macOS — layered rim and a quieter, continuous reading surface. */
+.hr-review[data-platform=mac] {
+  background: radial-gradient(ellipse at top right, color-mix(in srgb, var(--accent) 20%, var(--bg)), var(--bg) 80%);
+}
+.hr-review[data-platform=mac] .hr-card {
+  border-radius: 22px;
+  background: linear-gradient(165deg, color-mix(in srgb, var(--accent) 9%, var(--surface)), var(--surface) 37% 70%,
+    color-mix(in srgb, var(--accent) 8%, var(--surface)));
+  box-shadow: inset 0 0 0 2px var(--surface), var(--shadow-float);
+}
+.hr-review[data-platform=mac] .hr-bar { border-bottom: 0; padding: var(--space-4) var(--space-5) 0; }
+.hr-review[data-platform=mac] .hr-title { border-bottom: 1px solid var(--line); padding-bottom: var(--space-4); row-gap: var(--space-1); }
+.hr-review[data-platform=mac] .hr-windows { grid-row: span 2; width: 42px; height: 40px; }
+.hr-review[data-platform=mac] .hr-title p { grid-column: 2; }
+.hr-review[data-platform=mac] .hr-actions { border: 0; padding: 0; }
+.hr-review[data-platform=mac] .hr-actions button { border-radius: 11px; }
+.hr-review[data-platform=mac] .hr-discard { margin-inline: 0 auto; }
+.hr-review[data-platform=mac] .hr-copy { background: color-mix(in srgb, var(--accent) 11%, var(--surface)); }
+
+/* Windows — a bottom-right flyout and a separate information bar. */
+.hr-review[data-platform=windows] .hr-card { margin: auto 0 0 auto; border-radius: 8px; }
+.hr-review[data-platform=windows] .hr-bar { background: var(--bg-elev); border-radius: 8px 8px 0 0; }
+.hr-review[data-platform=windows] .hr-title p {
+  background: var(--held-bg);
+  color: var(--held-ink);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--held-border);
+  border-radius: var(--radius-ctrl);
+}
+
+/* Linux — tiled to the available area, with a separate destination row. */
+.hr-review[data-platform=linux] { padding: var(--space-2); }
+.hr-review[data-platform=linux] .hr-card {
+  width: 100%;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-color: var(--held-border);
+  box-shadow: none;
+}
+.hr-review[data-platform=linux] .hr-bar { border-bottom: 2px solid var(--held-border); }
+.hr-review[data-platform=linux] .hr-body { display: flex; flex-direction: column; flex: 1; }
+.hr-review[data-platform=linux] .hr-target {
+  border: 1px solid var(--line-control);
+  padding: var(--space-2) var(--space-3);
+  font: var(--text-sm) var(--font-mono);
+  flex-wrap: wrap;
+  column-gap: var(--space-4);
+}
+.hr-target span { color: var(--muted); }
+.hr-review[data-platform=linux] .hr-text { border-inline-start: 3px solid var(--held-border); padding-inline-start: var(--space-4); }
+.hr-review[data-platform=linux] .hr-actions { margin-block-start: auto; border: none; }
+.hr-review[data-small=true] { padding: var(--space-1); }
+.hr-review[data-small=true] .hr-card { width: 100%; }
+@container (max-width: 460px) {
+  .hr-review .hr-card .hr-bar { padding: var(--space-2) var(--space-3); }
+  .hr-body { padding: var(--space-3); }
+  .hr-title h2 { font-size: var(--text-xl); }
+  .hr-title p { font-size: var(--text-sm); }
+  .hr-review .hr-card .hr-windows { width: 28px; height: 28px; }
+  .hr-target { margin-top: var(--space-2); }
+  .hr-text { font-size: var(--text-lg); margin: var(--space-2) 0; }
+  .hr-actions { padding-top: var(--space-2); margin-top: var(--space-2); gap: var(--space-1); }
+  .hr-actions button, .hr-actions .hr-discard { padding-inline: var(--space-2); font-size: var(--text-xs); }
+  .hr-actions .hr-copy svg { display: none; }
+}
+@container (max-width: 305px) {
+  .hr-actions button { flex: 1 1 100%; }
+  .hr-bar { flex-wrap: wrap; }
+  .hr-page { order: 1; width: 100%; justify-content: center; }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .hr-review[data-platform=mac], .hr-review[data-platform=mac] .hr-card { background: var(--surface); box-shadow: none; }
+}

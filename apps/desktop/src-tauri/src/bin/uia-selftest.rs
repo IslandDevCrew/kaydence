@@ -79,7 +79,7 @@ mod win {
 
     pub fn run_probe(secs: u64) {
         countdown(secs);
-        let injector = WindowsTextInjector;
+        let injector = WindowsTextInjector::default();
         report_focus(&injector);
     }
 
@@ -88,7 +88,7 @@ mod win {
     /// own secure-field defense in depth still applies.
     pub fn run_direct(secs: u64, text: &str, paste: bool) {
         countdown(secs);
-        let mut injector = WindowsTextInjector;
+        let mut injector = WindowsTextInjector::default();
         report_focus(&injector);
         let (rung, result) = if paste {
             ("paste_clipboard", injector.paste_clipboard(text))
@@ -97,7 +97,7 @@ mod win {
         };
         match result {
             Ok(()) => println!("[{rung}] OK — check the target for {text:?}."),
-            Err(e) => println!("[{rung}] REFUSED/FAILED: {}", e.0),
+            Err(e) => println!("[{rung}] REFUSED/FAILED: {e}"),
         }
     }
 
@@ -105,7 +105,7 @@ mod win {
     /// printed SessionEvent is the wire-level truth (Injected/Held/Failed).
     pub fn run_inject(secs: u64, text: &str) {
         countdown(secs);
-        let mut injector = WindowsTextInjector;
+        let mut injector = WindowsTextInjector::default();
         let kind = report_focus(&injector);
         let id = SessionId(ulid::Ulid::new());
         let event =

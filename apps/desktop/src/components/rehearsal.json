@@ -1,0 +1,136 @@
+{
+  "reference": "Please send the meeting notes to the team. Save a copy on my computer so I can read it on the train tomorrow.",
+  "durationSec": 6.6361875,
+  "model": "whisper-base-en-q5_1",
+  "lane": "LocalGpu",
+  "frames": [
+    {
+      "timeSec": 0.45,
+      "text": "Please send.",
+      "decodeMs": 43.71
+    },
+    {
+      "timeSec": 0.7,
+      "text": "Please send them.",
+      "decodeMs": 20.234
+    },
+    {
+      "timeSec": 0.95,
+      "text": "Please send the meeting.",
+      "decodeMs": 22.6
+    },
+    {
+      "timeSec": 1.2,
+      "text": "Please send the meeting noted.",
+      "decodeMs": 21.971
+    },
+    {
+      "timeSec": 1.45,
+      "text": "Please send the meeting notes to the meeting notes.",
+      "decodeMs": 27.419
+    },
+    {
+      "timeSec": 1.7,
+      "text": "Please send the meeting notes to the team.",
+      "decodeMs": 26.377
+    },
+    {
+      "timeSec": 1.95,
+      "text": "Please send the meeting notes to the team.",
+      "decodeMs": 26.506
+    },
+    {
+      "timeSec": 2.2,
+      "text": "Please send the meeting notes to the team.",
+      "decodeMs": 27.203
+    },
+    {
+      "timeSec": 2.45,
+      "text": "Please send the meeting notes to the team.",
+      "decodeMs": 26.471
+    },
+    {
+      "timeSec": 2.7,
+      "text": "Please send the meeting notes to the team, save a",
+      "decodeMs": 27.096
+    },
+    {
+      "timeSec": 2.95,
+      "text": "Please send the meeting notes to the team, save a copy.",
+      "decodeMs": 31.005
+    },
+    {
+      "timeSec": 3.2,
+      "text": "Please send the meeting notes to the team, save a copy of the team.",
+      "decodeMs": 34.001
+    },
+    {
+      "timeSec": 3.45,
+      "text": "Please send the meeting notes to the team, save a copy on my website.",
+      "decodeMs": 34.54
+    },
+    {
+      "timeSec": 3.7,
+      "text": "Please send the meeting notes to the team, save a copy on my co-",
+      "decodeMs": 35.413
+    },
+    {
+      "timeSec": 3.95,
+      "text": "Please send the meeting notes to the team, save a copy on my computer.",
+      "decodeMs": 37.338
+    },
+    {
+      "timeSec": 4.2,
+      "text": "Please send the meeting notes to the team, save a copy on my computers.",
+      "decodeMs": 36.73
+    },
+    {
+      "timeSec": 4.45,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I...",
+      "decodeMs": 38.478
+    },
+    {
+      "timeSec": 4.7,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I can",
+      "decodeMs": 38.985
+    },
+    {
+      "timeSec": 4.95,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I can read",
+      "decodeMs": 41.034
+    },
+    {
+      "timeSec": 5.2,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I can read it",
+      "decodeMs": 45.668
+    },
+    {
+      "timeSec": 5.45,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I can read it on the",
+      "decodeMs": 47.65
+    },
+    {
+      "timeSec": 5.7,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I can read it on the train.",
+      "decodeMs": 51.024
+    },
+    {
+      "timeSec": 5.95,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I can read it on the train to",
+      "decodeMs": 66.535
+    },
+    {
+      "timeSec": 6.2,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I can read it on the train tomorrow.",
+      "decodeMs": 53.063
+    },
+    {
+      "timeSec": 6.45,
+      "text": "Please send the meeting notes to the team, save a copy on my computer so I can read it on the train tomorrow.",
+      "decodeMs": 51.949
+    }
+  ],
+  "finalText": "Please send the meeting notes to the team, save a copy on my computer so I can read it on the train tomorrow.",
+  "finalDecodeMs": 51.848,
+  "amplitudes": [16, 75, 79, 75, 74, 57, 25, 16, 79, 84, 74, 70, 69, 82, 85, 72, 72, 78, 76, 74, 76, 79, 73, 71, 71, 80, 79, 80, 65, 19, 26, 21, 42, 75, 75, 39, 82, 75, 15, 43, 46, 77, 80, 76, 76, 74, 72, 55, 42, 15, 1, 1, 1, 0, 0, 10, 15, 17, 78, 88, 85, 80, 37, 81, 81, 17, 30, 62, 94, 87, 85, 24, 48, 76, 78, 87, 89, 86, 75, 77, 75, 99, 100, 83, 65, 31, 63, 78, 67, 28, 25, 78, 77, 74, 81, 86, 87, 53, 24, 22, 86, 90, 91, 81, 93, 88, 80, 45, 22, 71, 88, 83, 75, 68, 83, 85, 80, 76, 81, 78, 70, 90, 88, 82, 76, 87, 90, 32, 40, 41, 86, 94, 86, 88, 82, 76, 49, 42, 84, 73, 82, 96, 100, 99, 90, 89, 82, 78, 64, 33, 13, 1, 0, 1, 0, 0]
+}

@@ -8,12 +8,13 @@
 //! ASR.
 #![allow(dead_code)]
 
+pub(crate) mod inputs;
 pub mod vad;
 pub mod wal;
 
 use crate::events::{SessionEvent, SessionId};
 use audioadapter_buffers::direct::InterleavedSlice;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use ringbuf::{
     traits::{Consumer, Producer, Split},
     HeapCons, HeapProd, HeapRb,
@@ -25,12 +26,13 @@ use std::sync::{
     Arc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ulid::Ulid;
 
 const INPUT_RING_SECONDS: usize = 2;
 const DRAIN_CHUNK_SAMPLES: usize = 1024;
 const DRAIN_IDLE_SLEEP: Duration = Duration::from_millis(5);
+const MIC_STALL_MS: u64 = 1_500;
 const FALLBACK_INPUT_SAMPLE_RATES: [cpal::SampleRate; 3] = [48_000, 44_100, 32_000];
 
 /// Metadata for a capture whose WAL was finalized and is ready for downstream
@@ -77,6 +79,8 @@ pub enum CaptureRuntimeError {
     Io(#[from] std::io::Error),
     #[error("no default input device")]
     NoInputDevice,
+    #[error("Selected input unavailable. Reconnect it or choose another microphone.")]
+    SelectedInputUnavailable,
     #[error("no supported input config can feed {0} Hz WAL PCM")]
     NoSupportedInputConfig(u32),
     #[error("unsupported input sample format: {0}")]
@@ -105,6 +109,205 @@ pub enum DrainError {
     Adapter(#[from] audioadapter_buffers::SizeError),
 }
 
+/// Local-only input health. No PCM or transcript crosses this boundary.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MicStatus {
+    pub paused: bool,
+    pub device: String,
+    pub received: bool,
+    pub speech: bool,
+    pub elapsed_ms: u64,
+    pub stalled: bool,
+    pub fault: bool,
+    pub dropped_input_samples: u64,
+}
+
+/// One-way gate for a single recording. The deadline worker needs neither
+/// the recorder lock nor the decoder to close the producer. A stale timer
+/// cannot affect the next capture, including on the same physical device.
+#[derive(Clone)]
+pub(crate) struct InputCutoff {
+    started: Instant,
+    end_ms: Arc<AtomicU64>,
+}
+
+impl Default for InputCutoff {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            end_ms: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+}
+
+impl InputCutoff {
+    pub(crate) fn close(&self) {
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        self.end_ms.fetch_min(elapsed, Ordering::AcqRel);
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.end_ms.load(Ordering::Acquire) != u64::MAX
+    }
+}
+
+struct MicMonitor {
+    cutoff: InputCutoff,
+    device: String,
+    // Even epochs listen, odd epochs mute. A complete pause/resume between
+    // callbacks must still force a new timestamp boundary on the next packet.
+    epoch: AtomicU64,
+    received_epoch: AtomicU64,
+    speech_epoch: AtomicU64,
+    last_packet_ms: AtomicU64,
+    fault: AtomicBool,
+    dropped: AtomicU64,
+}
+
+impl MicMonitor {
+    fn new(device: String) -> Self {
+        Self {
+            device,
+            cutoff: InputCutoff::default(),
+            epoch: AtomicU64::new(0),
+            received_epoch: AtomicU64::new(u64::MAX),
+            speech_epoch: AtomicU64::new(u64::MAX),
+            last_packet_ms: AtomicU64::new(0),
+            fault: AtomicBool::new(false),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.cutoff.started.elapsed().as_millis() as u64
+    }
+
+    fn observe_stall(&self, now: u64) -> bool {
+        // A slow focus query after the tail cannot create a false stall.
+        // A real interruption just before closure must still block delivery.
+        let now = now.min(self.cutoff.end_ms.load(Ordering::Acquire));
+        let stalled = self.epoch.load(Ordering::Acquire) & 1 == 0
+            && now.saturating_sub(self.last_packet_ms.load(Ordering::Acquire)) >= MIC_STALL_MS;
+        if stalled {
+            self.fault.store(true, Ordering::Release);
+        }
+        stalled
+    }
+
+    fn status(&self) -> MicStatus {
+        let elapsed_ms = self.elapsed_ms();
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let paused = epoch & 1 == 1;
+        let stalled = self.observe_stall(elapsed_ms);
+        let dropped_input_samples = self.dropped.load(Ordering::Acquire);
+        let fault = self.fault.load(Ordering::Acquire) || dropped_input_samples != 0;
+        let received = !paused && self.received_epoch.load(Ordering::Acquire) == epoch;
+        MicStatus {
+            paused,
+            device: self.device.clone(),
+            received,
+            speech: received && !fault && self.speech_epoch.load(Ordering::Acquire) == epoch,
+            elapsed_ms,
+            stalled,
+            fault,
+            dropped_input_samples,
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if (epoch & 1 == 1) != paused {
+            let now = self.elapsed_ms();
+            self.observe_stall(now);
+            self.last_packet_ms.store(now, Ordering::Release);
+            self.epoch.store(epoch.wrapping_add(1), Ordering::Release);
+        }
+    }
+}
+
+/// Real-time callback state. Use the same stream's capture clock to exclude
+/// packets spanning a resume boundary, even after a driver queue backs up.
+#[derive(Default)]
+struct PacketGate {
+    epoch: u64,
+    resume_after: Option<cpal::StreamInstant>,
+}
+
+impl PacketGate {
+    fn push<T: CaptureSample + Copy>(
+        &mut self,
+        data: &[T],
+        channels: usize,
+        timestamp: cpal::InputStreamTimestamp,
+        monitor: &MicMonitor,
+        producer: &mut HeapProd<f32>,
+    ) {
+        let epoch = monitor.epoch.load(Ordering::Acquire);
+        if !data.is_empty() && !monitor.cutoff.closed() && self.allows(epoch, timestamp) {
+            monitor.received_epoch.store(epoch, Ordering::Release);
+            push_interleaved_mono(data, channels, producer, &monitor.dropped);
+        }
+    }
+
+    fn allows(&mut self, epoch: u64, timestamp: cpal::InputStreamTimestamp) -> bool {
+        if epoch & 1 == 1 {
+            return false;
+        }
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.resume_after = Some(timestamp.callback);
+            return false;
+        }
+        !self
+            .resume_after
+            .is_some_and(|cutoff| timestamp.capture <= cutoff)
+    }
+}
+
+/// Owned by the drain thread. Only inspect audio after a successful WAL
+/// append. Keep at most 384 ms of normalized PCM, updated every 128 ms.
+struct MicMeter {
+    monitor: Arc<MicMonitor>,
+    epoch: u64,
+    window: Vec<f32>,
+}
+
+impl MicMeter {
+    fn new(monitor: Arc<MicMonitor>) -> Self {
+        Self {
+            monitor,
+            epoch: 0,
+            window: Vec::with_capacity(6_144),
+        }
+    }
+
+    fn append(&mut self, samples: &[f32]) {
+        let epoch = self.monitor.epoch.load(Ordering::Acquire);
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.window.clear();
+        }
+        if epoch & 1 == 1 || self.monitor.received_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        let now = self.monitor.elapsed_ms();
+        self.monitor.observe_stall(now);
+        self.monitor.last_packet_ms.store(now, Ordering::Release);
+        for &sample in samples {
+            self.window.push(sample);
+            if matches!(self.window.len(), 2_048 | 4_096 | 6_144) {
+                let speech = vad::speech_presence(&self.window) == vad::SpeechPresence::Speech;
+                self.monitor
+                    .speech_epoch
+                    .store(if speech { epoch } else { u64::MAX }, Ordering::Release);
+                if self.window.len() == 6_144 {
+                    self.window.drain(..2_048);
+                }
+            }
+        }
+    }
+}
+
 struct ActiveWalSession {
     id: SessionId,
     input: ActiveCaptureInput,
@@ -120,6 +323,7 @@ impl ActiveCaptureInput {
     fn stop(self) -> Result<StoppedCaptureInput, CaptureRuntimeError> {
         match self {
             Self::WalOnly(writer) => Ok(StoppedCaptureInput {
+                mic_fault: false,
                 writer,
                 dropped_input_samples: 0,
             }),
@@ -129,6 +333,7 @@ impl ActiveCaptureInput {
 }
 
 struct StoppedCaptureInput {
+    mic_fault: bool,
     writer: wal::WalWriter,
     dropped_input_samples: u64,
 }
@@ -142,7 +347,7 @@ enum CaptureInputMode {
 struct MicCaptureSession {
     stream: Option<cpal::Stream>,
     stop: Arc<AtomicBool>,
-    dropped_input_samples: Arc<AtomicU64>,
+    monitor: Arc<MicMonitor>,
     drain_thread: Option<JoinHandle<Result<wal::WalWriter, DrainError>>>,
 }
 
@@ -152,19 +357,30 @@ impl MicCaptureSession {
         writer: wal::WalWriter,
     ) -> Result<Self, CaptureRuntimeError> {
         let stop = Arc::new(AtomicBool::new(false));
-        let dropped_input_samples = Arc::clone(&prepared.dropped_input_samples);
+        let monitor = prepared.monitor;
         let drain = WalDrain::new(prepared.source_sample_rate)?;
-        let drain_thread = spawn_drain_thread(prepared.consumer, writer, Arc::clone(&stop), drain);
+        let drain_thread = spawn_drain_thread(
+            prepared.consumer,
+            writer,
+            Arc::clone(&stop),
+            drain,
+            Arc::clone(&monitor),
+        );
         let session = Self {
             stream: Some(prepared.stream),
             stop,
-            dropped_input_samples,
+            monitor,
             drain_thread: Some(drain_thread),
         };
 
         let Some(stream) = session.stream.as_ref() else {
             return Err(CaptureRuntimeError::DrainThreadPanicked);
         };
+        // Device setup or a permission dialog may have taken seconds.
+        session
+            .monitor
+            .last_packet_ms
+            .store(session.monitor.elapsed_ms(), Ordering::Release);
         if let Err(err) = stream.play() {
             if let Ok(stopped) = session.stop_and_reclaim() {
                 let path = stopped.writer.path().to_path_buf();
@@ -178,6 +394,7 @@ impl MicCaptureSession {
     }
 
     fn stop_and_reclaim(mut self) -> Result<StoppedCaptureInput, CaptureRuntimeError> {
+        self.monitor.observe_stall(self.monitor.elapsed_ms());
         drop(self.stream.take());
         self.stop.store(true, Ordering::Release);
         let writer = self
@@ -187,8 +404,9 @@ impl MicCaptureSession {
             .join()
             .map_err(|_| CaptureRuntimeError::DrainThreadPanicked)??;
         Ok(StoppedCaptureInput {
+            mic_fault: self.monitor.fault.load(Ordering::Acquire) || writer.samples_written() == 0,
             writer,
-            dropped_input_samples: self.dropped_input_samples.load(Ordering::Relaxed),
+            dropped_input_samples: self.monitor.dropped.load(Ordering::Acquire),
         })
     }
 }
@@ -196,16 +414,13 @@ impl MicCaptureSession {
 struct PreparedMicInput {
     stream: cpal::Stream,
     consumer: HeapCons<f32>,
-    dropped_input_samples: Arc<AtomicU64>,
+    monitor: Arc<MicMonitor>,
     source_sample_rate: cpal::SampleRate,
 }
 
 impl PreparedMicInput {
-    fn new() -> Result<Self, CaptureRuntimeError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or(CaptureRuntimeError::NoInputDevice)?;
+    fn new(selected: Option<&inputs::Endpoint>) -> Result<Self, CaptureRuntimeError> {
+        let device = inputs::resolve(selected)?;
         let supported = choose_input_config(&device)?;
         let sample_format = supported.sample_format();
         let config = supported.config();
@@ -213,20 +428,21 @@ impl PreparedMicInput {
         let source_sample_rate = config.sample_rate;
         let rb = HeapRb::<f32>::new((source_sample_rate as usize) * INPUT_RING_SECONDS);
         let (producer, consumer) = rb.split();
-        let dropped_input_samples = Arc::new(AtomicU64::new(0));
+        let device_name = inputs::status_label(&device, selected);
+        let monitor = Arc::new(MicMonitor::new(device_name));
         let stream = build_input_stream(
             &device,
             &config,
             sample_format,
             producer,
-            Arc::clone(&dropped_input_samples),
+            Arc::clone(&monitor),
             channels,
         )?;
 
         Ok(Self {
             stream,
             consumer,
-            dropped_input_samples,
+            monitor,
             source_sample_rate,
         })
     }
@@ -240,6 +456,8 @@ pub struct WalCaptureRuntime {
     sessions_dir: PathBuf,
     active: Option<ActiveWalSession>,
     input_mode: CaptureInputMode,
+    selected_input: Option<inputs::Endpoint>,
+    last_mic_fault: bool,
 }
 
 impl WalCaptureRuntime {
@@ -256,6 +474,8 @@ impl WalCaptureRuntime {
             sessions_dir: app_data_dir.into().join("sessions"),
             active: None,
             input_mode,
+            selected_input: None,
+            last_mic_fault: false,
         }
     }
 
@@ -267,13 +487,54 @@ impl WalCaptureRuntime {
         self.active.as_ref().map(|session| session.id)
     }
 
+    fn monitor(&self) -> Option<&MicMonitor> {
+        match &self.active.as_ref()?.input {
+            ActiveCaptureInput::Mic(mic) => Some(&mic.monitor),
+            ActiveCaptureInput::WalOnly(_) => None,
+        }
+    }
+
+    pub(crate) fn input_cutoff(&self) -> Option<InputCutoff> {
+        self.monitor().map(|mic| mic.cutoff.clone())
+    }
+
+    pub(crate) fn close_input(&self) {
+        if let Some(monitor) = self.monitor() {
+            monitor.cutoff.close();
+        }
+    }
+
+    pub fn set_capture_paused(&mut self, paused: bool) -> Result<(), String> {
+        let monitor = self
+            .monitor()
+            .ok_or_else(|| "No active microphone.".to_owned())?;
+        monitor.set_paused(paused);
+        Ok(())
+    }
+
+    pub fn mic_status(&self) -> Option<MicStatus> {
+        self.monitor().map(MicMonitor::status)
+    }
+
+    pub fn active_mic_fault(&self) -> bool {
+        self.mic_status().is_some_and(|status| status.fault)
+    }
+
+    /// Includes stream errors that arrived after the last UI poll but before
+    /// CPAL shut down. Check immediately after a successful finalize_capture.
+    pub fn last_mic_fault(&self) -> bool {
+        self.last_mic_fault
+    }
+
     pub fn start_capture(&mut self, at_ms: u64) -> Result<SessionId, CaptureRuntimeError> {
         if let Some(active) = &self.active {
             return Err(CaptureRuntimeError::AlreadyActive(active.id));
         }
 
         let prepared_mic = match self.input_mode {
-            CaptureInputMode::DefaultMic => Some(PreparedMicInput::new()?),
+            CaptureInputMode::DefaultMic => {
+                Some(PreparedMicInput::new(self.selected_input.as_ref())?)
+            }
             CaptureInputMode::WalOnly => None,
         };
         let id = SessionId::new(Ulid::new());
@@ -282,6 +543,7 @@ impl WalCaptureRuntime {
             Some(prepared) => ActiveCaptureInput::Mic(MicCaptureSession::start(prepared, writer)?),
             None => ActiveCaptureInput::WalOnly(writer),
         };
+        self.last_mic_fault = false;
         self.active = Some(ActiveWalSession {
             id,
             input,
@@ -299,6 +561,7 @@ impl WalCaptureRuntime {
         };
 
         let stopped = active.input.stop()?;
+        self.last_mic_fault = stopped.mic_fault || stopped.dropped_input_samples > 0;
         let samples_written = stopped.writer.samples_written();
         let dropped_input_samples = stopped.dropped_input_samples;
         let wal_path = stopped.writer.finalize()?;
@@ -506,39 +769,39 @@ fn build_input_stream(
     config: &cpal::StreamConfig,
     sample_format: cpal::SampleFormat,
     producer: HeapProd<f32>,
-    dropped_input_samples: Arc<AtomicU64>,
+    monitor: Arc<MicMonitor>,
     channels: usize,
 ) -> Result<cpal::Stream, CaptureRuntimeError> {
     match sample_format {
         cpal::SampleFormat::F32 => {
-            build_input_stream_for::<f32>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<f32>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::F64 => {
-            build_input_stream_for::<f64>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<f64>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::I8 => {
-            build_input_stream_for::<i8>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<i8>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::I16 => {
-            build_input_stream_for::<i16>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<i16>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::I32 => {
-            build_input_stream_for::<i32>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<i32>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::I64 => {
-            build_input_stream_for::<i64>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<i64>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::U8 => {
-            build_input_stream_for::<u8>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<u8>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::U16 => {
-            build_input_stream_for::<u16>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<u16>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::U32 => {
-            build_input_stream_for::<u32>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<u32>(device, config, producer, monitor, channels)
         }
         cpal::SampleFormat::U64 => {
-            build_input_stream_for::<u64>(device, config, producer, dropped_input_samples, channels)
+            build_input_stream_for::<u64>(device, config, producer, monitor, channels)
         }
         sample_format => Err(CaptureRuntimeError::UnsupportedSampleFormat(sample_format)),
     }
@@ -548,17 +811,19 @@ fn build_input_stream_for<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     mut producer: HeapProd<f32>,
-    dropped_input_samples: Arc<AtomicU64>,
+    monitor: Arc<MicMonitor>,
     channels: usize,
 ) -> Result<cpal::Stream, CaptureRuntimeError>
 where
     T: cpal::SizedSample + CaptureSample + Copy + Send + 'static,
 {
-    let err_fn = |err| eprintln!("Kaydence audio input stream error: {err}");
+    let errors = Arc::clone(&monitor);
+    let err_fn = move |_| errors.fault.store(true, Ordering::Release);
+    let mut gate = PacketGate::default();
     let stream = device.build_input_stream(
         config,
-        move |data: &[T], _| {
-            push_interleaved_mono(data, channels, &mut producer, &dropped_input_samples);
+        move |data: &[T], info| {
+            gate.push(data, channels, info.timestamp(), &monitor, &mut producer);
         },
         err_fn,
         None,
@@ -595,23 +860,27 @@ fn spawn_drain_thread(
     mut writer: wal::WalWriter,
     stop: Arc<AtomicBool>,
     mut drain: WalDrain,
+    monitor: Arc<MicMonitor>,
 ) -> JoinHandle<Result<wal::WalWriter, DrainError>> {
     thread::spawn(move || {
         let mut scratch = vec![0.0; DRAIN_CHUNK_SAMPLES];
+        let mut meter = MicMeter::new(monitor);
         loop {
+            // A final empty read must happen *after* the producer stopped.
+            let finishing = stop.load(Ordering::Acquire);
             let n = consumer.pop_slice(&mut scratch);
             if n > 0 {
-                drain.append(&mut writer, &scratch[..n])?;
+                drain.append(&mut writer, &scratch[..n], &mut meter)?;
                 continue;
             }
 
-            if stop.load(Ordering::Acquire) {
+            if finishing {
                 break;
             }
 
             thread::sleep(DRAIN_IDLE_SLEEP);
         }
-        drain.finish(&mut writer)?;
+        drain.finish(&mut writer, &mut meter)?;
         Ok(writer)
     })
 }
@@ -632,17 +901,30 @@ impl WalDrain {
         )?)))
     }
 
-    fn append(&mut self, writer: &mut wal::WalWriter, samples: &[f32]) -> Result<(), DrainError> {
+    fn append(
+        &mut self,
+        writer: &mut wal::WalWriter,
+        samples: &[f32],
+        meter: &mut MicMeter,
+    ) -> Result<(), DrainError> {
         match self {
-            Self::Passthrough => writer.append(samples).map_err(DrainError::Wal),
-            Self::Resampling(drain) => drain.append(writer, samples),
+            Self::Passthrough => {
+                writer.append(samples)?;
+                meter.append(samples);
+                Ok(())
+            }
+            Self::Resampling(drain) => drain.append(writer, samples, meter),
         }
     }
 
-    fn finish(&mut self, writer: &mut wal::WalWriter) -> Result<(), DrainError> {
+    fn finish(
+        &mut self,
+        writer: &mut wal::WalWriter,
+        meter: &mut MicMeter,
+    ) -> Result<(), DrainError> {
         match self {
             Self::Passthrough => Ok(()),
-            Self::Resampling(drain) => drain.finish(writer),
+            Self::Resampling(drain) => drain.finish(writer, meter),
         }
     }
 }
@@ -674,17 +956,26 @@ impl ResamplingWalDrain {
         })
     }
 
-    fn append(&mut self, writer: &mut wal::WalWriter, samples: &[f32]) -> Result<(), DrainError> {
+    fn append(
+        &mut self,
+        writer: &mut wal::WalWriter,
+        samples: &[f32],
+        meter: &mut MicMeter,
+    ) -> Result<(), DrainError> {
         self.input_buffer.extend_from_slice(samples);
         while self.input_buffer.len() >= self.resampler.input_frames_next() {
-            self.process_next(writer, None)?;
+            self.process_next(writer, None, meter)?;
         }
         Ok(())
     }
 
-    fn finish(&mut self, writer: &mut wal::WalWriter) -> Result<(), DrainError> {
+    fn finish(
+        &mut self,
+        writer: &mut wal::WalWriter,
+        meter: &mut MicMeter,
+    ) -> Result<(), DrainError> {
         if self.processed_any || !self.input_buffer.is_empty() {
-            self.process_next(writer, Some(self.input_buffer.len()))?;
+            self.process_next(writer, Some(self.input_buffer.len()), meter)?;
         }
         Ok(())
     }
@@ -693,6 +984,7 @@ impl ResamplingWalDrain {
         &mut self,
         writer: &mut wal::WalWriter,
         partial_len: Option<usize>,
+        meter: &mut MicMeter,
     ) -> Result<(), DrainError> {
         let input_frames = partial_len.unwrap_or_else(|| self.resampler.input_frames_next());
         let output_frames = self.resampler.output_frames_next();
@@ -711,6 +1003,7 @@ impl ResamplingWalDrain {
                 .process_into_buffer(&input, &mut output, indexing.as_ref())?;
 
         writer.append(&self.output_buffer[..output_written])?;
+        meter.append(&self.output_buffer[..output_written]);
         let consumed = if partial_len.is_some() {
             self.input_buffer.len()
         } else {
@@ -870,6 +1163,104 @@ mod tests {
     }
 
     #[test]
+    fn pause_excludes_muted_and_late_packets_from_the_wal() {
+        let data = tmp();
+        let writer = wal::WalWriter::create(&data.join("sessions"), "01MUTE").unwrap();
+        let monitor = Arc::new(MicMonitor::new("fixture".into()));
+        let (mut producer, consumer) = HeapRb::<f32>::new(16).split();
+        let mut gate = PacketGate::default();
+        let mut feed = |sample: f32, capture: i64, callback: i64| {
+            let stamp = cpal::InputStreamTimestamp {
+                capture: cpal::StreamInstant::new(capture, 0),
+                callback: cpal::StreamInstant::new(callback, 0),
+            };
+            gate.push(&[sample], 1, stamp, &monitor, &mut producer);
+        };
+        feed(0.25, 0, 1);
+        monitor.set_paused(true);
+        feed(0.9, 1, 2);
+        assert!(monitor.status().paused);
+        monitor.set_paused(false);
+        feed(0.9, 2, 4); // boundary packet
+        feed(0.9, 3, 5); // stale driver queue
+        assert!(!monitor.status().received);
+        feed(0.5, 6, 7);
+        monitor.set_paused(true);
+        monitor.set_paused(false); // even if no callback saw the muted state
+        feed(0.9, 7, 9);
+        feed(0.75, 10, 11);
+        // A late driver packet cannot revive an ended recording, even
+        // when the UI toggles pause while a final focus probe is blocked.
+        monitor.cutoff.close();
+        feed(0.9, 11, 12);
+        monitor.set_paused(true);
+        monitor.set_paused(false);
+        feed(0.9, 12, 13);
+        feed(0.9, 14, 15);
+        assert_eq!(monitor.status().dropped_input_samples, 0);
+
+        let writer = spawn_drain_thread(
+            consumer,
+            writer,
+            Arc::new(AtomicBool::new(true)),
+            WalDrain::Passthrough,
+            monitor,
+        )
+        .join()
+        .unwrap()
+        .unwrap();
+        let samples = wal::read_samples(&writer.finalize().unwrap())
+            .unwrap()
+            .samples;
+        assert_eq!(samples.len(), 3);
+        for (actual, expected) in samples.iter().zip([0.25, 0.5, 0.75]) {
+            assert!((actual - expected).abs() < 0.001);
+        }
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn mic_status_distinguishes_waiting_quiet_speech_pause_and_faults() {
+        let monitor = Arc::new(MicMonitor::new("fixture".into()));
+        let mut meter = MicMeter::new(Arc::clone(&monitor));
+        assert!(!monitor.status().received);
+        monitor.received_epoch.store(0, Ordering::Release);
+        meter.append(&[0.0; 2_048]);
+        let quiet = monitor.status();
+        assert!(quiet.received && !quiet.speech && !quiet.fault);
+        meter.append(&vad::test_voiced_samples(4096, 0.04));
+        assert!(monitor.status().speech);
+        meter.append(&[0.0; 8_192]);
+        assert!(!monitor.status().speech);
+        assert!(meter.window.len() <= 6_144);
+        monitor.set_paused(true);
+        assert!(!monitor.observe_stall(MIC_STALL_MS * 3));
+        monitor.set_paused(false);
+        assert!(!monitor.status().received);
+        assert!(monitor.observe_stall(monitor.elapsed_ms() + MIC_STALL_MS));
+        assert!(monitor.status().fault); // retained even if packets resume
+    }
+
+    #[test]
+    fn last_packet_is_checked_against_the_input_cutoff_even_after_a_long_lookup() {
+        for (end, lost) in [(MIC_STALL_MS - 1, false), (MIC_STALL_MS, true)] {
+            let monitor = MicMonitor::new("fixture".into());
+            monitor.cutoff.end_ms.store(end, Ordering::Release);
+            assert_eq!(monitor.observe_stall(MIC_STALL_MS * 3), lost);
+        }
+    }
+
+    #[test]
+    fn packet_loss_or_device_errors_each_block_delivery() {
+        let monitor = MicMonitor::new("fixture".into());
+        monitor.dropped.store(1, Ordering::Release);
+        assert!(monitor.status().fault);
+        let monitor = MicMonitor::new("fixture".into());
+        monitor.fault.store(true, Ordering::Release);
+        assert!(monitor.status().fault);
+    }
+
+    #[test]
     fn input_callback_downmixes_without_blocking_and_counts_overflow() {
         let rb = HeapRb::<f32>::new(2);
         let (mut producer, mut consumer) = rb.split();
@@ -902,7 +1293,13 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(true));
 
         let drain = WalDrain::new(wal::SAMPLE_RATE).unwrap();
-        let handle = spawn_drain_thread(consumer, writer, stop, drain);
+        let handle = spawn_drain_thread(
+            consumer,
+            writer,
+            stop,
+            drain,
+            Arc::new(MicMonitor::new(String::new())),
+        );
         let writer = handle.join().unwrap().unwrap();
 
         assert_eq!(writer.samples_written(), 3);
@@ -920,8 +1317,9 @@ mod tests {
         let mut drain = WalDrain::new(48_000).unwrap();
         let samples = vec![0.25f32; 4_800];
 
-        drain.append(&mut writer, &samples).unwrap();
-        drain.finish(&mut writer).unwrap();
+        let mut meter = MicMeter::new(Arc::new(MicMonitor::new(String::new())));
+        drain.append(&mut writer, &samples, &mut meter).unwrap();
+        drain.finish(&mut writer, &mut meter).unwrap();
 
         let samples_written = writer.samples_written();
         assert!(samples_written > 1_200);

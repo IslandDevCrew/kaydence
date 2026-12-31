@@ -6,8 +6,6 @@
 //! window titles or content.
 
 use crate::events::{AppRef, CleanupDial};
-#[cfg(target_os = "macos")]
-use std::process::Command;
 
 pub const DEFAULT_PROFILE_ID: &str = "default";
 pub const UNKNOWN_APP_ID: &str = "unknown";
@@ -152,28 +150,15 @@ pub struct MacOsFrontmostAppDetector;
 #[cfg(target_os = "macos")]
 impl FrontmostAppDetector for MacOsFrontmostAppDetector {
     fn frontmost_app(&mut self) -> Option<AppRef> {
-        let output = Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                r#"tell application "System Events""#,
-                "-e",
-                "set frontApp to first application process whose frontmost is true",
-                "-e",
-                "set frontName to name of frontApp",
-                "-e",
-                "set frontBundle to bundle identifier of frontApp",
-                "-e",
-                "return frontBundle & tab & frontName",
-                "-e",
-                "end tell",
-            ])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8(output.stdout).ok()?;
-        parse_macos_frontmost_app(&stdout)
+        // Draft polling must not launch System Events or request Automation
+        // access. Only app identity crosses this boundary, never window text.
+        objc2::rc::autoreleasepool(|_| {
+            let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            macos_app_ref(
+                &app.bundleIdentifier()?.to_string(),
+                &app.localizedName()?.to_string(),
+            )
+        })
     }
 }
 
@@ -295,11 +280,8 @@ pub fn unknown_app_ref() -> AppRef {
 }
 
 #[cfg(target_os = "macos")]
-fn parse_macos_frontmost_app(stdout: &str) -> Option<AppRef> {
-    let trimmed = stdout.trim();
-    let mut parts = trimmed.splitn(2, '\t');
-    let id = parts.next()?.trim();
-    let name = parts.next()?.trim();
+fn macos_app_ref(id: &str, name: &str) -> Option<AppRef> {
+    let (id, name) = (id.trim(), name.trim());
     if id.is_empty() || id == "missing value" || name.is_empty() {
         return None;
     }
@@ -393,7 +375,7 @@ mod tests {
     #[test]
     fn macos_frontmost_parser_reads_bundle_id_and_name() {
         assert_eq!(
-            parse_macos_frontmost_app("com.apple.Safari\tSafari\n"),
+            macos_app_ref("com.apple.Safari", "Safari\n"),
             Some(AppRef {
                 id: "com.apple.Safari".to_string(),
                 name: "Safari".to_string(),
@@ -404,9 +386,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_frontmost_parser_rejects_missing_identity() {
-        assert_eq!(parse_macos_frontmost_app("missing value\tFinder\n"), None);
-        assert_eq!(parse_macos_frontmost_app("Finder\n"), None);
-        assert_eq!(parse_macos_frontmost_app("com.apple.finder\t\n"), None);
+        assert_eq!(macos_app_ref("missing value", "Finder"), None);
+        assert_eq!(macos_app_ref("", "Finder"), None);
+        assert_eq!(macos_app_ref("com.apple.finder", "\n"), None);
     }
 
     #[test]

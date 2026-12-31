@@ -6,7 +6,7 @@
 //! Unicode, layout-independent), and the shared clipboard fallback rides on a
 //! Ctrl+V synthesized the same way. Compiled only on Windows.
 //!
-//! The injector is stateless: the runtime boxes it as `dyn TextInjector +
+//! The injector stores only the bound app ID: the runtime boxes it as `dyn TextInjector +
 //! Send`, and COM interface pointers are not `Send`, so every call creates its
 //! UIA client on the calling thread (COM is initialized once per thread and
 //! deliberately never uninitialized — it lives as long as the thread).
@@ -132,7 +132,7 @@ fn ensure_com() -> Result<(), InjectError> {
             ready.set(true);
             Ok(())
         } else {
-            Err(InjectError(format!(
+            Err(InjectError::Message(format!(
                 "Windows COM initialization failed: {hr}"
             )))
         }
@@ -142,7 +142,7 @@ fn ensure_com() -> Result<(), InjectError> {
 fn uia_client() -> Result<IUIAutomation, InjectError> {
     ensure_com()?;
     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-        .map_err(|e| InjectError(format!("UI Automation client unavailable: {e}")))
+        .map_err(|e| InjectError::Message(format!("UI Automation client unavailable: {e}")))
 }
 
 /// The focused element plus its facts. `Unavailable` = UIA itself is down
@@ -160,7 +160,7 @@ enum FocusProbe {
 fn probe_focus() -> FocusProbe {
     let uia = match uia_client() {
         Ok(uia) => uia,
-        Err(e) => return FocusProbe::Unavailable(e.0),
+        Err(e) => return FocusProbe::Unavailable(e.to_string()),
     };
     let element = match unsafe { uia.GetFocusedElement() } {
         Ok(element) => element,
@@ -211,13 +211,40 @@ fn element_pattern<T: Interface>(element: &IUIAutomationElement, pattern_id: i32
 // ─────────────────────────────── the injector ──────────────────────────────
 
 #[derive(Debug, Default)]
-pub struct WindowsTextInjector;
+pub struct WindowsTextInjector {
+    destination: super::Destination,
+    unverified: std::cell::Cell<bool>,
+}
 
 impl TextInjector for WindowsTextInjector {
+    fn take_unverified_focus(&self) -> bool {
+        self.unverified.replace(false)
+    }
+
+    fn capture_window(&self) -> super::WindowBinding {
+        super::WindowBinding::capture()
+    }
+
+    fn bind_destination(
+        &mut self,
+        target: Option<&crate::events::AppRef>,
+        window: &super::WindowBinding,
+    ) {
+        self.destination.bind(target, window);
+    }
+
     fn caps(&self) -> InjectorCaps {
-        match probe_focus() {
+        self.checked_caps(super::UnknownFieldPolicy::Lenient)
+            .unwrap_or(InjectorCaps::NONE)
+    }
+
+    fn checked_caps(&self, policy: super::UnknownFieldPolicy) -> Result<InjectorCaps, InjectError> {
+        Ok(match probe_focus() {
             FocusProbe::Focused { facts, .. } => {
                 let kind = classify_uia_focus(&facts);
+                if kind == FieldKind::Secure {
+                    return Err(InjectError::SecureField);
+                }
                 let injectable = kind == FieldKind::Editable;
                 InjectorCaps {
                     native_text_insert: injectable && supports_native_insert(&facts),
@@ -229,19 +256,19 @@ impl TextInjector for WindowsTextInjector {
                     clipboard: injectable,
                 }
             }
-            // UIA down: degrade to keystrokes; the Unknown-focus policy has
-            // already decided whether injection may proceed at all.
-            FocusProbe::Unavailable(_) => InjectorCaps {
-                native_text_insert: false,
-                keystroke: KeystrokeChannel::WindowsSendInput,
-                clipboard: true,
-            },
-            FocusProbe::NoFocus => InjectorCaps {
-                native_text_insert: false,
-                keystroke: KeystrokeChannel::None,
-                clipboard: false,
-            },
-        }
+            FocusProbe::Unavailable(_) if policy == super::UnknownFieldPolicy::Strict => {
+                return Err(InjectError::SecureField);
+            }
+            FocusProbe::Unavailable(_) => {
+                self.unverified.set(true);
+                InjectorCaps {
+                    native_text_insert: false,
+                    keystroke: KeystrokeChannel::WindowsSendInput,
+                    clipboard: true,
+                }
+            }
+            FocusProbe::NoFocus => InjectorCaps::NONE,
+        })
     }
 
     fn focused_field(&self) -> FieldKind {
@@ -253,58 +280,67 @@ impl TextInjector for WindowsTextInjector {
     }
 
     fn insert_native(&mut self, text: &str) -> Result<(), InjectError> {
-        let FocusProbe::Focused { element, facts } = probe_focus() else {
-            return Err(InjectError(
-                "Windows native insert refused: no UIA focused element".to_string(),
-            ));
+        let (element, facts) = match probe_focus() {
+            FocusProbe::Focused { element, facts } => (element, facts),
+            FocusProbe::Unavailable(_) => return Err(InjectError::SecureField),
+            FocusProbe::NoFocus => return Err(InjectError::Unavailable),
         };
-        require_editable(&facts, "Windows native insert")?;
+        require_editable(&facts)?;
         let value_pattern =
             element_pattern::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId.0)
-                .ok_or_else(|| {
-                    InjectError("Windows focused field exposes no ValuePattern".to_string())
-                })?;
+                .ok_or(InjectError::Unavailable)?;
         if unsafe { value_pattern.CurrentIsReadOnly() }.map_or(true, |b| b.as_bool()) {
-            return Err(InjectError(
-                "Windows focused field's ValuePattern is read-only".to_string(),
-            ));
+            return Err(InjectError::Unavailable);
         }
-        let composed = compose_insertion(&element, &value_pattern, text);
+        let composed = compose_insertion(&element, &value_pattern, text)?;
+        let client = uia_client().map_err(|_| InjectError::Unavailable)?;
+        let current =
+            unsafe { client.GetFocusedElement() }.map_err(|_| InjectError::Unavailable)?;
+        require_editable(&gather_facts(&current))?;
+        // SetValue replaces the entire control. Refuse if native focus,
+        // contents, or the insertion point changed during composition.
+        if !unsafe { client.CompareElements(&element, &current) }.is_ok_and(|b| b.as_bool())
+            || compose_insertion(&current, &value_pattern, text)? != composed
+        {
+            return Err(InjectError::Unavailable);
+        }
+        self.destination.verify()?;
         unsafe { value_pattern.SetValue(&BSTR::from(composed.as_str())) }
-            .map_err(|e| InjectError(format!("Windows UIA SetValue failed: {e}")))
+            .map_err(|e| InjectError::Message(format!("Windows UIA SetValue failed: {e}")))
     }
 
     fn synth_text(&mut self, text: &str) -> Result<(), InjectError> {
-        match probe_focus() {
-            FocusProbe::Focused { facts, .. } => {
-                require_editable(&facts, "Windows keystroke insert")?;
-            }
-            // UIA down: the shared policy (Lenient/Strict on Unknown) already
-            // ran — typing is the degraded-mode contract, not a bypass.
-            FocusProbe::Unavailable(_) => {}
-            FocusProbe::NoFocus => {
-                return Err(InjectError(
-                    "Windows keystroke insert refused: no focused element".to_string(),
-                ));
-            }
-        }
-        send_unicode_text(&normalize_newlines_for_keystrokes(text))
+        self.synth_checked(text, super::UnknownFieldPolicy::Strict)
+    }
+
+    fn synth_checked(
+        &mut self,
+        text: &str,
+        policy: super::UnknownFieldPolicy,
+    ) -> Result<(), InjectError> {
+        send_unicode_text(
+            &normalize_newlines_for_keystrokes(text),
+            policy,
+            &self.destination,
+            &self.unverified,
+        )
     }
 
     fn paste_clipboard(&mut self, text: &str) -> Result<(), InjectError> {
-        match probe_focus() {
-            FocusProbe::Focused { facts, .. } => {
-                require_editable(&facts, "Windows clipboard paste")?;
-            }
-            FocusProbe::Unavailable(_) => {}
-            FocusProbe::NoFocus => {
-                return Err(InjectError(
-                    "Windows clipboard paste refused: no focused element".to_string(),
-                ));
-            }
-        }
+        self.paste_checked(text, super::UnknownFieldPolicy::Strict)
+    }
+
+    fn paste_checked(
+        &mut self,
+        text: &str,
+        policy: super::UnknownFieldPolicy,
+    ) -> Result<(), InjectError> {
+        guard_send(probe_focus(), policy, false, &self.unverified)?;
+        self.destination.verify()?;
         let mut clipboard = WindowsClipboard::default();
         clipboard_paste(&mut clipboard, text, || {
+            guard_send(probe_focus(), policy, false, &self.unverified)?;
+            self.destination.verify()?;
             send_ctrl_v()?;
             // Let the target's message loop consume the paste before restore.
             thread::sleep(Duration::from_millis(PASTE_SETTLE_MS));
@@ -313,17 +349,35 @@ impl TextInjector for WindowsTextInjector {
     }
 }
 
-/// Defense in depth: the shared `decide_secure` gate has already run, but no
-/// backend method will act on a secure or non-editable focus either.
-fn require_editable(facts: &UiaFocusFacts, action: &str) -> Result<(), InjectError> {
+// Never relax a Strict decision on the last probe or a later SendInput batch.
+// After the first batch even a refusal can mean that some text arrived.
+fn guard_send(
+    probe: FocusProbe,
+    policy: super::UnknownFieldPolicy,
+    started: bool,
+    unverified: &std::cell::Cell<bool>,
+) -> Result<(), InjectError> {
+    let result = match probe {
+        FocusProbe::Focused { facts, .. } => require_editable(&facts),
+        FocusProbe::Unavailable(_) if policy == super::UnknownFieldPolicy::Lenient => {
+            unverified.set(true);
+            Ok(())
+        }
+        FocusProbe::Unavailable(_) => Err(InjectError::SecureField),
+        FocusProbe::NoFocus => Err(InjectError::Unavailable),
+    };
+    if started {
+        result.map_err(InjectError::after_partial_send)
+    } else {
+        result
+    }
+}
+
+fn require_editable(facts: &UiaFocusFacts) -> Result<(), InjectError> {
     match classify_uia_focus(facts) {
         FieldKind::Editable => Ok(()),
-        FieldKind::Secure => Err(InjectError(format!(
-            "{action} refused: secure field focused (non-negotiable #8)"
-        ))),
-        FieldKind::NoTarget | FieldKind::Unknown => Err(InjectError(format!(
-            "{action} refused: no editable field focused"
-        ))),
+        FieldKind::Secure => Err(InjectError::SecureField),
+        FieldKind::NoTarget | FieldKind::Unknown => Err(InjectError::Unavailable),
     }
 }
 
@@ -336,18 +390,18 @@ fn compose_insertion(
     element: &IUIAutomationElement,
     value_pattern: &IUIAutomationValuePattern,
     text: &str,
-) -> String {
+) -> Result<String, InjectError> {
     if let Some(text_pattern) =
         element_pattern::<IUIAutomationTextPattern>(element, UIA_TextPatternId.0)
     {
         if let Some((prefix, suffix)) = split_at_selection(&text_pattern) {
-            return format!("{prefix}{text}{suffix}");
+            return Ok(format!("{prefix}{text}{suffix}"));
         }
     }
     let current = unsafe { value_pattern.CurrentValue() }
-        .map(|b| b.to_string())
-        .unwrap_or_default();
-    format!("{current}{text}")
+        .map_err(|_| InjectError::Unavailable)?
+        .to_string();
+    Ok(format!("{current}{text}"))
 }
 
 /// Split the document text around the current selection/caret: everything
@@ -406,14 +460,14 @@ pub fn normalize_newlines_for_keystrokes(text: &str) -> String {
 /// Type `text` into the focused control via `SendInput` `KEYEVENTF_UNICODE` —
 /// full Unicode (surrogate pairs are sent unit-by-unit and reassembled by the
 /// target), independent of keyboard layout.
-fn send_unicode_text(text: &str) -> Result<(), InjectError> {
+fn send_unicode_text(
+    text: &str,
+    policy: super::UnknownFieldPolicy,
+    destination: &super::Destination,
+    unverified: &std::cell::Cell<bool>,
+) -> Result<(), InjectError> {
     let units: Vec<u16> = text.encode_utf16().collect();
     for (idx, chunk) in units.chunks(SENDINPUT_CHUNK / 2).enumerate() {
-        if idx > 0 {
-            if let FocusProbe::Focused { facts, .. } = probe_focus() {
-                require_editable(&facts, "Windows keystroke chunk")?;
-            }
-        }
         let inputs: Vec<INPUT> = chunk
             .iter()
             .flat_map(|&unit| {
@@ -423,7 +477,11 @@ fn send_unicode_text(text: &str) -> Result<(), InjectError> {
                 ]
             })
             .collect();
-        send_inputs(&inputs)?;
+        guard_send(probe_focus(), policy, idx > 0, unverified)?;
+        destination
+            .verify()
+            .and_then(|()| send_inputs(&inputs))
+            .map_err(|e| if idx == 0 { e } else { e.after_partial_send() })?;
     }
     Ok(())
 }
@@ -455,8 +513,10 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), InjectError> {
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent as usize == inputs.len() {
         Ok(())
+    } else if sent == 0 {
+        Err(InjectError::Unavailable)
     } else {
-        Err(InjectError(format!(
+        Err(InjectError::Message(format!(
             "Windows SendInput delivered {sent} of {} events (input blocked by the foreground app or UIPI)",
             inputs.len()
         )))
@@ -496,7 +556,7 @@ impl Clipboard for WindowsClipboard {
         let format_count = unsafe { CountClipboardFormats() };
         let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok();
         if format_count > 0 && !has_text {
-            return Err(InjectError(
+            return Err(InjectError::Message(
                 "clipboard holds non-text content Kaydence cannot restore — refusing the \
                  clipboard fallback (Pitfall P2)"
                     .to_string(),
@@ -515,8 +575,9 @@ impl Clipboard for WindowsClipboard {
             }
             None if self.mutated => {
                 let _guard = ClipboardGuard::open()?;
-                unsafe { EmptyClipboard() }
-                    .map_err(|e| InjectError(format!("Windows clipboard clear failed: {e}")))
+                unsafe { EmptyClipboard() }.map_err(|e| {
+                    InjectError::Message(format!("Windows clipboard clear failed: {e}"))
+                })
             }
             None => Ok(()),
         }
@@ -540,7 +601,7 @@ impl ClipboardGuard {
             }
             thread::sleep(Duration::from_millis(5 * (attempt + 1)));
         }
-        Err(InjectError(
+        Err(InjectError::Message(
             "Windows clipboard is held by another process".to_string(),
         ))
     }
@@ -590,15 +651,15 @@ fn write_clipboard_text(
     exclude_from_history: bool,
 ) -> Result<(), InjectError> {
     unsafe { EmptyClipboard() }
-        .map_err(|e| InjectError(format!("Windows clipboard clear failed: {e}")))?;
+        .map_err(|e| InjectError::Message(format!("Windows clipboard clear failed: {e}")))?;
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = units.len() * std::mem::size_of::<u16>();
     let global = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
-        .map_err(|e| InjectError(format!("Windows clipboard allocation failed: {e}")))?;
+        .map_err(|e| InjectError::Message(format!("Windows clipboard allocation failed: {e}")))?;
     let locked = unsafe { GlobalLock(global) };
     if locked.is_null() {
         let _ = unsafe { GlobalFree(Some(global)) };
-        return Err(InjectError(
+        return Err(InjectError::Message(
             "Windows clipboard allocation could not be locked".to_string(),
         ));
     }
@@ -609,7 +670,9 @@ fn write_clipboard_text(
     // On success the system owns the allocation; on failure we must free it.
     if let Err(e) = unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0))) } {
         let _ = unsafe { GlobalFree(Some(global)) };
-        return Err(InjectError(format!("Windows clipboard write failed: {e}")));
+        return Err(InjectError::Message(format!(
+            "Windows clipboard write failed: {e}"
+        )));
     }
     if exclude_from_history {
         set_windows_clipboard_exclusion_markers();
@@ -676,6 +739,34 @@ pub fn foreground_app() -> Option<AppRef> {
     })
 }
 
+/// Only compare this value. Never call through a handle saved at key-down.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct WindowPin {
+    handle: usize,
+    pid: u32,
+}
+
+impl WindowPin {
+    pub(super) fn capture() -> Option<Self> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0;
+        if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0 || pid == 0 {
+            return None;
+        }
+        Some(Self {
+            handle: hwnd.0 as usize,
+            pid,
+        })
+    }
+
+    pub(super) fn matches_current(&self) -> bool {
+        Self::capture().as_ref() == Some(self)
+    }
+}
+
 fn window_process_image(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
     if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0 || pid == 0 {
@@ -700,6 +791,32 @@ fn window_process_image(hwnd: HWND) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_policy_applies_to_every_batch_and_paste_even_after_capability_selection() {
+        use super::super::UnknownFieldPolicy::{Lenient, Strict};
+        let warned = std::cell::Cell::new(false);
+        let down = || FocusProbe::Unavailable("UIA offline".into());
+        assert_eq!(
+            guard_send(down(), Strict, false, &warned),
+            Err(InjectError::SecureField)
+        );
+        assert_eq!(
+            guard_send(down(), Strict, true, &warned),
+            Err(InjectError::PartialSecureField)
+        );
+        assert!(!warned.get());
+        assert!(guard_send(down(), Lenient, false, &warned).is_ok());
+        assert!(warned.get());
+        assert_eq!(
+            guard_send(FocusProbe::NoFocus, Lenient, false, &warned),
+            Err(InjectError::Unavailable)
+        );
+        assert!(matches!(
+            guard_send(FocusProbe::NoFocus, Strict, true, &warned),
+            Err(InjectError::Message(_))
+        ));
+    }
 
     fn facts(control_type: i32) -> UiaFocusFacts {
         UiaFocusFacts {
@@ -808,7 +925,7 @@ mod tests {
     fn focused_field_probe_does_not_panic_headless() {
         // On CI this may be Unknown (no UIA session) or whatever has focus;
         // the contract is only that probing never panics or hangs.
-        let injector = WindowsTextInjector;
+        let injector = WindowsTextInjector::default();
         let _ = injector.focused_field();
         let _ = injector.caps();
     }

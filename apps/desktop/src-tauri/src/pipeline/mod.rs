@@ -6,7 +6,7 @@
 
 use crate::audio::{
     self,
-    vad::{SpeechGate, SpeechGateConfig, SpeechSegment, VadDetector},
+    vad::{DictationVad, SpeechGate, SpeechGateConfig, SpeechSegment, VadDetector},
 };
 use crate::cleanup;
 use crate::dictionary;
@@ -93,6 +93,7 @@ where
         summary: &audio::CaptureSessionSummary,
     ) -> Result<Vec<SessionEvent>, PipelineError> {
         let wal_samples = audio::wal::read_samples(&summary.wal_path)?;
+        self.detector.prepare_capture(&wal_samples.samples);
         let mut gate = SpeechGate::new(&mut self.detector, self.vad_config);
         let mut segments = gate.push_samples(&wal_samples.samples);
         if let Some(segment) = gate.flush() {
@@ -101,7 +102,24 @@ where
         let max_pass_samples = MAX_PASS_SECONDS as usize * wal_samples.sample_rate as usize;
 
         let mut events = vec![summary.audio_persisted_event()];
-        for segment in join_segments(segments, max_pass_samples) {
+        let passes = join_segments(segments, max_pass_samples);
+        // Check every planned pass before starting ASR. A doubtful pass must
+        // not turn a partial dictation into a successful automatic insertion.
+        if (passes.is_empty()
+            && wal_samples.samples.iter().any(|&s| s != 0.0)
+            && !self.detector.accepts_pass(&wal_samples.samples))
+            || passes
+                .iter()
+                .any(|p| !self.detector.accepts_pass(&p.samples))
+        {
+            events.push(SessionEvent::Failed {
+                id: summary.id,
+                stage: Stage::Vad,
+                error: "Speech unclear. Recording available in History.".into(),
+            });
+            return Ok(events);
+        }
+        for segment in passes {
             let request = AsrRequest::new(
                 summary.id,
                 wal_samples.sample_rate,
@@ -195,6 +213,8 @@ pub fn committed_text(events: &[SessionEvent]) -> Option<CommittedText> {
 
     for event in events {
         match event {
+            // A successful fragment must never mark a failed capture delivered.
+            SessionEvent::Failed { .. } => return None,
             SessionEvent::CleanFinal {
                 id: event_id, text, ..
             } => {
@@ -222,7 +242,7 @@ pub fn committed_text(events: &[SessionEvent]) -> Option<CommittedText> {
 pub fn default_runtime_pipeline(
     selected_model_id: Option<&str>,
     selected_lane: Option<&str>,
-) -> TranscriptionPipeline<crate::audio::vad::EnergyVad> {
+) -> TranscriptionPipeline<DictationVad> {
     let engine_lane = match selected_lane {
         Some("gpu") => EngineLane::LocalGpu,
         _ => EngineLane::LocalCpu,
@@ -236,11 +256,16 @@ pub fn default_runtime_pipeline(
 
 pub fn default_runtime_pipeline_with_asr(
     asr_state: engine::LocalAsrAdapterState,
-) -> TranscriptionPipeline<crate::audio::vad::EnergyVad> {
+) -> TranscriptionPipeline<DictationVad> {
+    dictation_pipeline(engine::local_asr_stack(asr_state))
+}
+
+/// Shared by the application and the pinned offline fixture probe.
+pub fn dictation_pipeline(engines: EngineStack) -> TranscriptionPipeline<DictationVad> {
     TranscriptionPipeline::new(
-        crate::audio::vad::EnergyVad::new(0.01),
+        DictationVad::default(),
         SpeechGateConfig::default(),
-        engine::local_asr_stack(asr_state),
+        engines,
     )
 }
 
@@ -533,8 +558,65 @@ mod tests {
     }
 
     #[test]
+    fn dictation_keeps_last_segment_when_a_partial_frame_finishes_the_pause() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = dictation_pipeline(EngineStack::new(vec![QueueEngine::boxed(
+            vec![Ok(AsrTranscript::raw("last words"))],
+            Arc::clone(&requests),
+        )]));
+        let mut pcm = audio::vad::test_voiced_samples(4096, 0.15);
+        pcm.extend([0.0; 4800]);
+        let (summary, dir) = summary_for_samples(&pcm);
+        let events = runtime.process_capture(&summary).unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(committed_text(&events)
+            .unwrap()
+            .text
+            .to_lowercase()
+            .contains("last words"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dictation_retains_uncertain_audio_and_never_decodes_or_commits_it() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = dictation_pipeline(EngineStack::new(vec![QueueEngine::boxed(
+            vec![Ok(AsrTranscript::raw("real utterance"))],
+            Arc::clone(&requests),
+        )]));
+        let (summary, dir) = summary_for_samples(&[0.2; 8_000]);
+        let events = runtime.process_capture(&summary).unwrap();
+        assert_eq!(events[0], summary.audio_persisted_event());
+        assert!(matches!(
+            events.as_slice(),
+            [
+                _,
+                SessionEvent::Failed {
+                    stage: Stage::Vad,
+                    ..
+                }
+            ]
+        ));
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(committed_text(&events).is_none());
+        assert_eq!(
+            wal::read_samples(&summary.wal_path).unwrap().samples.len(),
+            8_000
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A loud prior session must not raise the threshold on the next one.
+        let (summary, dir) = summary_for_samples(&audio::vad::test_voiced_samples(4_800, 0.003));
+        let events = runtime.process_capture(&summary).unwrap();
+        assert!(committed_text(&events).is_some());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn default_runtime_pipeline_reports_pending_selected_asr_adapter() {
-        let (summary, app_data) = summary_for_samples(&[0.0, 0.0, 0.5, 0.5]);
+        let (summary, app_data) =
+            summary_for_samples(&audio::vad::test_voiced_samples(4_800, 0.15));
         let mut pipeline = default_runtime_pipeline(Some("fixture-asr"), Some("cpu"));
 
         let events = pipeline.process_capture(&summary).unwrap();
@@ -558,7 +640,8 @@ mod tests {
     #[cfg(not(feature = "asr-onnx"))]
     #[test]
     fn default_runtime_pipeline_reports_verified_artifact_adapter_boundary() {
-        let (summary, app_data) = summary_for_samples(&[0.0, 0.0, 0.5, 0.5]);
+        let (summary, app_data) =
+            summary_for_samples(&audio::vad::test_voiced_samples(4_800, 0.15));
         let mut pipeline =
             default_runtime_pipeline_with_asr(engine::LocalAsrAdapterState::VerifiedArtifact {
                 spec: engine::LocalAsrAdapterSpec {
@@ -587,6 +670,30 @@ mod tests {
         );
         assert!(committed_text(&events).is_none());
         let _ = std::fs::remove_dir_all(app_data);
+    }
+
+    #[test]
+    fn incomplete_passes_are_never_committed() {
+        let id = session_id();
+        let mut events = [
+            SessionEvent::RawFinal {
+                id,
+                text: "fragment".into(),
+            },
+            SessionEvent::CleanFinal {
+                id,
+                text: "Fragment.".into(),
+                dial: CleanupDial::Light,
+            },
+            SessionEvent::Failed {
+                id,
+                stage: Stage::Recognize,
+                error: "second pass".into(),
+            },
+        ];
+        assert_eq!(committed_text(&events), None);
+        events.reverse();
+        assert_eq!(committed_text(&events), None);
     }
 
     #[test]

@@ -89,6 +89,12 @@ impl AppSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppCleanupRule {
+    pub app: crate::events::AppRef,
+    pub dial: CleanupDial,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSettingsFile {
     pub schema_version: u16,
     #[serde(default)]
@@ -99,6 +105,8 @@ pub struct UserSettingsFile {
     pub hotkey_primary_binding: Option<String>,
     #[serde(default)]
     pub cleanup_default_dial: Option<CleanupDial>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_cleanup_rules: Vec<AppCleanupRule>,
     #[serde(default)]
     pub first_run_started_at_ms: Option<u64>,
     #[serde(default)]
@@ -128,6 +136,7 @@ impl Default for UserSettingsFile {
             hotkey_mode: None,
             hotkey_primary_binding: None,
             cleanup_default_dial: None,
+            app_cleanup_rules: Vec::new(),
             first_run_started_at_ms: None,
             first_dictation_completed: false,
             first_dictation_completed_at_ms: None,
@@ -156,6 +165,22 @@ impl UserSettingsFile {
         }
         if let Some(binding) = self.hotkey_primary_binding.as_deref() {
             validate_hotkey_binding(binding)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for rule in &self.app_cleanup_rules {
+            let app = &rule.app;
+            if rule.dial == CleanupDial::Full
+                || app.id.eq_ignore_ascii_case("unknown")
+                || !seen.insert(&app.id)
+                || [&app.id, &app.name].iter().any(|s| {
+                    s.is_empty()
+                        || s.trim() != s.as_str()
+                        || s.len() > 512
+                        || s.contains(char::is_control)
+                })
+            {
+                return Err(SettingsError::InvalidAppCleanupRule);
+            }
         }
         if let (Some(started), Some(completed)) = (
             self.first_run_started_at_ms,
@@ -214,6 +239,20 @@ impl SettingsStore {
         let json = serde_json::to_string_pretty(settings)?;
         crate::privacy_fs::write_private_file(&self.path, json.as_bytes())?;
         Ok(())
+    }
+
+    pub fn set_app_cleanup_rule(
+        &self,
+        app: crate::events::AppRef,
+        dial: Option<CleanupDial>,
+    ) -> Result<Vec<AppCleanupRule>, SettingsStoreError> {
+        let mut file = self.load()?;
+        file.app_cleanup_rules.retain(|rule| rule.app.id != app.id);
+        if let Some(dial) = dial {
+            file.app_cleanup_rules.push(AppCleanupRule { app, dial });
+        }
+        self.save(&file)?;
+        Ok(file.app_cleanup_rules)
     }
 }
 
@@ -517,6 +556,10 @@ pub struct FirstRunStatus {
     pub next_step: FirstRunNextStep,
     pub permission_requirements: Vec<FirstRunPermissionRequirement>,
     pub microphone_permission_ready: bool,
+    /// A completed insertion observed in this process. Historical setup
+    /// timestamps cannot establish current access or prove a specific API.
+    #[serde(default)]
+    pub delivery_observed: bool,
     pub input_permission_ready: bool,
     pub hotkey_registered: bool,
     pub hotkey_registration_error: Option<String>,
@@ -537,6 +580,7 @@ impl Default for FirstRunStatus {
             next_step: FirstRunNextStep::default(),
             permission_requirements: first_run_permission_requirements(),
             microphone_permission_ready: false,
+            delivery_observed: false,
             input_permission_ready: false,
             hotkey_registered: false,
             hotkey_registration_error: None,
@@ -907,6 +951,10 @@ pub struct FirstRunModelDownloadPreflight {
     pub file: String,
     pub state: FirstRunModelState,
     pub detail: String,
+    /// The reviewed client is compiled into this build. Registry metadata can
+    /// be available even in an offline build, e.g. for local file import.
+    #[serde(default)]
+    pub download_enabled: bool,
     pub available: bool,
     pub destination_path: Option<String>,
     pub expected_sha256: Option<String>,
@@ -1476,6 +1524,8 @@ pub enum SettingsError {
     InvalidHotkeyBinding(String),
     #[error("invalid cleanup dial: {0}")]
     InvalidCleanupDial(String),
+    #[error("app cleanup requires a known app and Raw or Light")]
+    InvalidAppCleanupRule,
     #[error("unknown first-run permission requirement: {0}")]
     UnknownPermissionRequirement(String),
     #[error("invalid first-run timing: {0}")]
